@@ -469,7 +469,8 @@ fn print_record(r: &RunRecord, header: bool) {
         println!("  {:<w$}{status:<24}{time}", t.name);
         for s in t.steps.iter().filter(|s| !s.ok) {
             if let Some(e) = &s.error {
-                println!("      {}: {}", s.command, e.lines().last().unwrap_or(e));
+                let last = e.lines().last().unwrap_or(e);
+                println!("      {}: {}", s.command, sys::sanitize(last));
             }
         }
     }
