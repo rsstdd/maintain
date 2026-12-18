@@ -55,6 +55,9 @@ impl Context {
     }
 
     fn on_path(&self, m: &Manager) -> Option<PathBuf> {
+        if let Some(rel) = m.fixed {
+            return self.platform.wsl.then(|| sys::windows_exe(rel)).flatten();
+        }
         crate::locate::find(
             &m.program,
             &self.path_var,

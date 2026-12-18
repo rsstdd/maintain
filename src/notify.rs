@@ -59,9 +59,10 @@ pub fn body(record: &RunRecord) -> String {
 }
 
 pub fn send(p: &Platform, title: &str, body: &str) -> Result<(), String> {
+    let powershell = crate::sys::win(crate::sys::POWERSHELL);
     let (program, args): (&str, Vec<String>) = if p.wsl {
         (
-            "powershell.exe",
+            powershell.as_str(),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),

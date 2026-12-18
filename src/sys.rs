@@ -169,6 +169,57 @@ impl Drop for SudoKeepAlive {
     }
 }
 
+/// Programs under `C:\\Windows\\System32`, which only Windows admins can write.
+pub const POWERSHELL: &str = "WindowsPowerShell/v1.0/powershell.exe";
+pub const WSL: &str = "wsl.exe";
+pub const SCHTASKS: &str = "schtasks.exe";
+
+/// Mount points of Windows drives in `/proc/mounts` (WSL mounts them over 9p
+/// with `aname=drvfs`, or as `drvfs`), `/mnt/c` first.
+pub fn parse_windows_mounts(mounts: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (_, point, fstype, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            (fstype == "drvfs" || opts.split([',', ';']).any(|o| o == "aname=drvfs"))
+                .then(|| PathBuf::from(point.replace("\\040", " ")))
+        })
+        .collect();
+    out.sort_by_key(|p| p != Path::new("/mnt/c"));
+    out
+}
+
+/// `C:\\Windows\\System32` as seen from WSL.
+fn windows_system32() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        parse_windows_mounts(&mounts)
+            .into_iter()
+            .map(|m| m.join("Windows/System32"))
+            .find(|d| d.is_dir())
+    })
+    .as_deref()
+}
+
+/// A Windows system program at its fixed path, never looked up on PATH, where
+/// any folder the Windows user can write could stand in for it.
+pub fn windows_exe(rel: &str) -> Option<PathBuf> {
+    windows_system32()
+        .map(|d| d.join(rel))
+        .filter(|p| p.is_file())
+}
+
+/// `windows_exe` as a program name to run; a path that won't start if Windows
+/// isn't reachable, so callers just see the command fail.
+pub fn win(rel: &str) -> String {
+    windows_exe(rel).map_or_else(
+        || format!("/mnt/c/Windows/System32/{rel}"),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
 /// Replaces control characters (escape sequences, carriage returns, bells,
 /// C1 controls) with `?`, so text that came from other programs, such as
 /// process, container or app names, can't drive the terminal. Newlines and
@@ -244,6 +295,23 @@ mod tests {
         let link = dir.path().join("env");
         std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
         assert!(trusted_root_path(&link).is_err());
+    }
+
+    #[test]
+    fn windows_mounts() {
+        let mounts = "drivers /usr/lib/wsl/drivers 9p ro,aname=drivers;fmask=222 0 0\n\
+            D:\\134 /mnt/d 9p rw,noatime,aname=drvfs;path=D:\\;uid=1000 0 0\n\
+            C:\\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000 0 0\n\
+            X: /mnt/my\\040drive drvfs rw 0 0\n\
+            /dev/sdc / ext4 rw 0 0\n";
+        assert_eq!(
+            parse_windows_mounts(mounts),
+            [
+                PathBuf::from("/mnt/c"),
+                PathBuf::from("/mnt/d"),
+                PathBuf::from("/mnt/my drive")
+            ]
+        );
     }
 
     #[test]

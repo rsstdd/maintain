@@ -134,6 +134,8 @@ pub struct Manager {
     pub default_enabled: bool,
     /// A Windows program reached through WSL interop (lives under `/mnt/<drive>/`).
     pub windows_side: bool,
+    /// A program under `C:\\Windows\\System32`, used from there instead of PATH.
+    pub fixed: Option<&'static str>,
     pub group: Group,
     pub dynamic: Option<Dynamic>,
     /// One argument list per step.
@@ -148,6 +150,7 @@ impl Manager {
             sudo,
             default_enabled: true,
             windows_side: false,
+            fixed: None,
             group,
             dynamic: None,
             steps: steps
@@ -176,7 +179,13 @@ impl Manager {
             false,
             &[&["-NoProfile", "-NonInteractive", "-Command", script]],
         )
-        .windows()
+        .fixed(crate::sys::POWERSHELL)
+    }
+
+    /// A Windows system program, used from System32 rather than found on PATH.
+    fn fixed(mut self, rel: &'static str) -> Self {
+        self.fixed = Some(rel);
+        self.windows()
     }
 
     fn windows(mut self) -> Self {
@@ -428,7 +437,7 @@ fn windows(p: &Platform) -> Vec<Manager> {
         .windows()
         .opt_in(),
         Manager::new(G, "wsl-update", "wsl.exe", false, &[&["--update"]])
-            .windows()
+            .fixed(crate::sys::WSL)
             .opt_in(),
         // Microsoft Store apps, which winget doesn't update.
         Manager::new(

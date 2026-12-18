@@ -173,6 +173,7 @@ impl Config {
                 sudo: c.sudo,
                 default_enabled: c.enabled,
                 windows_side: c.windows_side,
+                fixed: None,
                 group: c.group,
                 dynamic: None,
                 steps: c.steps.clone(),
