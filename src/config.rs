@@ -2,19 +2,28 @@
 //! (default `~/.config/maintain/config.toml`, on macOS too).
 //!
 //! ```toml
+//! notify = "failure"          # always | failure | never
+//! disk_warn_percent = 85
+//! stale_after_days = 14
+//! history_keep = 50
+//!
+//! [schedule]
+//! frequency = "weekly"        # daily | weekly | monthly
+//!
 //! [managers.brew]
 //! enabled = false
 //!
 //! [managers.winget]
-//! enabled = true          # opt in to the Windows side on WSL
+//! enabled = true              # opt in to the Windows side on WSL
 //!
 //! [managers.apt]
 //! steps = [["update"], ["full-upgrade", "-y"]]
 //!
 //! [[custom]]
-//! name = "npm"
-//! program = "npm"
-//! steps = [["update", "-g"]]
+//! name = "tldr"
+//! program = "tldr"
+//! group = "dev"
+//! steps = [["--update"]]
 //! ```
 
 use std::collections::BTreeMap;
@@ -23,15 +32,29 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::managers::{ALL_NAMES, Manager};
+use crate::managers::{ALL_NAMES, Group, Manager};
+use crate::notify;
+use crate::schedule::Frequency;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub notify: Option<notify::Mode>,
+    pub disk_warn_percent: Option<u8>,
+    pub stale_after_days: Option<u32>,
+    pub history_keep: Option<usize>,
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
     #[serde(default)]
     pub managers: BTreeMap<String, Override>,
     #[serde(default)]
     pub custom: Vec<Custom>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleConfig {
+    pub frequency: Option<Frequency>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,11 +75,17 @@ pub struct Custom {
     pub enabled: bool,
     #[serde(default)]
     pub windows_side: bool,
+    #[serde(default = "updates")]
+    pub group: Group,
     pub steps: Vec<Vec<String>>,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn updates() -> Group {
+    Group::Updates
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -88,13 +117,25 @@ pub fn parse(s: &str) -> Result<Config, toml::de::Error> {
 }
 
 impl Config {
-    /// Applies overrides and appends custom managers.
-    /// Overrides for a known manager that doesn't exist on this platform are ignored.
+    pub fn disk_warn_percent(&self) -> u8 {
+        self.disk_warn_percent.unwrap_or(85).clamp(1, 100)
+    }
+
+    pub fn stale_after_days(&self) -> u32 {
+        self.stale_after_days.unwrap_or(14)
+    }
+
+    pub fn history_keep(&self) -> usize {
+        self.history_keep.unwrap_or(50).max(1)
+    }
+
+    /// Applies overrides and appends custom tasks.
+    /// Overrides for a known task that doesn't exist on this platform are ignored.
     pub fn apply(&self, managers: &mut Vec<Manager>) -> Result<(), String> {
         for (name, ov) in &self.managers {
             if !ALL_NAMES.contains(&name.as_str()) {
                 return Err(format!(
-                    "config: unknown manager [managers.{name}] (known: {})",
+                    "config: unknown task [managers.{name}] (known: {})",
                     ALL_NAMES.join(", ")
                 ));
             }
@@ -106,13 +147,17 @@ impl Config {
             }
             if let Some(steps) = &ov.steps {
                 m.steps = steps.clone();
+                m.dynamic = None;
             }
         }
 
         for c in &self.custom {
-            if ALL_NAMES.contains(&c.name.as_str()) || managers.iter().any(|m| m.name == c.name) {
+            if ALL_NAMES.contains(&c.name.as_str())
+                || Group::parse(&c.name).is_some()
+                || managers.iter().any(|m| m.name == c.name)
+            {
                 return Err(format!(
-                    "config: custom manager '{}' clashes with an existing name",
+                    "config: custom task '{}' clashes with an existing name",
                     c.name
                 ));
             }
@@ -122,6 +167,8 @@ impl Config {
                 sudo: c.sudo,
                 default_enabled: c.enabled,
                 windows_side: c.windows_side,
+                group: c.group,
+                dynamic: None,
                 steps: c.steps.clone(),
             });
         }
@@ -133,14 +180,10 @@ impl Config {
 mod tests {
     use super::*;
     use crate::managers::builtin;
-    use crate::platform::{Os, Platform, parse_os_release};
+    use crate::platform::Platform;
 
     fn ubuntu() -> Vec<Manager> {
-        builtin(&Platform {
-            os: Os::Linux,
-            distro: Some(parse_os_release("ID=ubuntu")),
-            wsl: true,
-        })
+        builtin(&Platform::test_linux("ID=ubuntu", true))
     }
 
     fn get<'a>(ms: &'a [Manager], name: &str) -> &'a Manager {
@@ -160,9 +203,10 @@ mod tests {
             [managers.mas]            # macOS-only: ignored on Linux
             enabled = false
             [[custom]]
-            name = "npm"
-            program = "npm"
-            steps = [["update", "-g"]]
+            name = "tldr"
+            program = "tldr"
+            group = "dev"
+            steps = [["--update"]]
             "#,
         )
         .unwrap();
@@ -172,27 +216,54 @@ mod tests {
         assert!(!get(&ms, "brew").default_enabled);
         assert!(get(&ms, "winget").default_enabled);
         assert_eq!(get(&ms, "apt").steps.len(), 2);
-        let npm = get(&ms, "npm");
-        assert!(npm.default_enabled && !npm.sudo);
-        assert_eq!(npm.steps, [["update", "-g"]]);
+        let t = get(&ms, "tldr");
+        assert!(t.default_enabled && !t.sudo && t.group == Group::Dev);
     }
 
     #[test]
-    fn unknown_manager_is_an_error() {
+    fn settings() {
+        let cfg = parse(
+            "notify = \"always\"\ndisk_warn_percent = 90\nhistory_keep = 0\n[schedule]\nfrequency = \"daily\"",
+        )
+        .unwrap();
+        assert_eq!(cfg.notify, Some(notify::Mode::Always));
+        assert_eq!(cfg.disk_warn_percent(), 90);
+        assert_eq!(cfg.stale_after_days(), 14);
+        assert_eq!(cfg.history_keep(), 1);
+        assert_eq!(cfg.schedule.frequency, Some(Frequency::Daily));
+        assert!(parse("notify = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn steps_override_disables_dynamic() {
+        let cfg = parse("[managers.snap-revisions]\nsteps = [[\"list\"]]").unwrap();
+        let mut ms = ubuntu();
+        cfg.apply(&mut ms).unwrap();
+        assert!(get(&ms, "snap-revisions").dynamic.is_none());
+    }
+
+    #[test]
+    fn unknown_task_is_an_error() {
         let cfg = parse("[managers.yum]\nenabled = true").unwrap();
         assert!(cfg.apply(&mut ubuntu()).unwrap_err().contains("yum"));
     }
 
     #[test]
     fn custom_name_clash_is_an_error() {
-        let cfg = parse("[[custom]]\nname = \"apt\"\nprogram = \"x\"\nsteps = []").unwrap();
-        assert!(cfg.apply(&mut ubuntu()).is_err());
+        for name in ["apt", "cleanup"] {
+            let cfg = parse(&format!(
+                "[[custom]]\nname = \"{name}\"\nprogram = \"x\"\nsteps = []"
+            ))
+            .unwrap();
+            assert!(cfg.apply(&mut ubuntu()).is_err(), "{name}");
+        }
     }
 
     #[test]
     fn bad_toml_and_unknown_keys_fail() {
         assert!(parse("[managers.apt\n").is_err());
         assert!(parse("[managers.apt]\nenable = true").is_err());
+        assert!(parse("colour = true").is_err());
     }
 
     #[test]

@@ -22,7 +22,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo run -- --list
-      - run: cargo run -- --dry-run
+      - run: cargo run -- --dry-run --with windows
+      - run: cargo run -- --dry-run --json | jq -e .platform
+      # Exits 1 when it finds something to warn about (e.g. a nearly full runner disk).
+      - run: cargo run -- doctor || [ $? -eq 1 ]
+      - run: cargo run -- schedule install --print
 
   msrv:
     runs-on: ubuntu-latest

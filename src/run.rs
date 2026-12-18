@@ -1,0 +1,549 @@
+//! Orchestrates runs and the read-only subcommands.
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use indicatif::{ProgressBar, ProgressStyle};
+use jiff::{Timestamp, tz::TimeZone};
+use log::{error, info, warn};
+
+use crate::cli::{self, RunArgs};
+use crate::config::{self, Config};
+use crate::health::{self, Finding};
+use crate::managers::{self, Manager};
+use crate::notify;
+use crate::platform::Platform;
+use crate::runner::{self, DryRun, Event, Report, Runner, StepResult, SystemRunner};
+use crate::schedule;
+use crate::state::{self, Lock, LockError, RunRecord};
+use crate::sudoers;
+use crate::sys::{self, fmt_ago, fmt_duration};
+
+pub const EXIT_RUNNING: u8 = 3;
+
+pub struct Context {
+    pub platform: Platform,
+    pub config: Config,
+    pub all: Vec<Manager>,
+    path_var: OsString,
+}
+
+impl Context {
+    pub fn load(config_path: Option<&Path>) -> Result<Self, String> {
+        let platform = Platform::detect();
+        let mut all = managers::builtin(&platform);
+        let config = match config_path {
+            Some(p) => config::load(p, true)?,
+            None => match config::default_path() {
+                Some(p) => config::load(&p, false)?,
+                None => Config::default(),
+            },
+        };
+        config.apply(&mut all)?;
+        Ok(Self {
+            platform,
+            config,
+            all,
+            path_var: std::env::var_os("PATH").unwrap_or_default(),
+        })
+    }
+
+    pub fn locate(&self, m: &Manager) -> Option<PathBuf> {
+        crate::locate::find(
+            &m.program,
+            &self.path_var,
+            self.platform.wsl,
+            m.windows_side,
+        )
+    }
+
+    fn health_settings(&self) -> health::Settings {
+        health::Settings {
+            disk_warn_percent: self.config.disk_warn_percent(),
+            stale_after_days: self.config.stale_after_days(),
+        }
+    }
+
+    /// Default-selected, installed tasks that need sudo, with their static steps
+    /// as full argv (no `sudo` prefix). Dynamic ones are returned by name.
+    fn sudo_commands(&self) -> (Vec<Vec<String>>, Vec<String>) {
+        let mut commands = Vec::new();
+        let mut dynamic = Vec::new();
+        let defaults = cli::select(&self.all, &RunArgs::default()).unwrap_or_default();
+        for m in defaults.iter().filter(|m| m.sudo) {
+            let Some(path) = self.locate(m) else { continue };
+            if m.dynamic.is_some() {
+                dynamic.push(m.name.clone());
+            } else {
+                commands.extend(
+                    m.steps
+                        .iter()
+                        .map(|s| runner::build_argv(m, &path, s, true)),
+                );
+            }
+        }
+        (commands, dynamic)
+    }
+}
+
+fn last_run(dir: Option<&Path>) -> Option<RunRecord> {
+    state::recent(dir?, 1).into_iter().next()
+}
+
+fn local(ts: Timestamp) -> String {
+    ts.to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+// ---------------------------------------------------------------- run
+
+struct Planned {
+    m: Manager,
+    path: PathBuf,
+    steps: Vec<Vec<String>>,
+    skip: Option<String>,
+}
+
+pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
+    let selected = cli::select(&ctx.all, a)?;
+    if a.list {
+        print_list(ctx, &selected);
+        return Ok(0);
+    }
+
+    let state_dir = state::state_dir();
+    let _lock = if a.dry_run {
+        None
+    } else {
+        match state_dir.as_deref().map(Lock::acquire) {
+            Some(Ok(lock)) => Some(lock),
+            Some(Err(LockError::Running(pid))) => {
+                error!("another maintain run is in progress (pid {pid})");
+                return Ok(EXIT_RUNNING);
+            }
+            Some(Err(LockError::Io(e))) => {
+                warn!("could not take the run lock: {e}");
+                None
+            }
+            None => None,
+        }
+    };
+
+    let started = Timestamp::now();
+    info!("Platform: {}", ctx.platform.describe());
+    let previous = last_run(state_dir.as_deref());
+    if let Some(prev) = &previous {
+        info!(
+            "Last run {}",
+            fmt_ago(started.as_second() - prev.finished.as_second())
+        );
+    }
+
+    // Locate and work out steps.
+    let mut plan = Vec::new();
+    for m in selected {
+        let Some(path) = ctx.locate(&m) else {
+            info!("{} not installed, skipping", m.name);
+            continue;
+        };
+        let steps = m.expand(&path);
+        if steps.is_empty() {
+            info!("{}: nothing to do", m.name);
+            continue;
+        }
+        plan.push(Planned {
+            m,
+            path,
+            steps,
+            skip: None,
+        });
+    }
+
+    // sudo: one prompt up front, or (unattended) only what sudoers allows.
+    let root = sys::is_root();
+    let mut keepalive = None;
+    let needs_sudo = |p: &Planned| p.m.sudo && !root;
+    if !a.dry_run && plan.iter().any(needs_sudo) {
+        if a.unattended {
+            for p in plan.iter_mut().filter(|p| p.m.sudo && !root) {
+                let allowed = p
+                    .steps
+                    .iter()
+                    .all(|s| sys::sudo_allows(&runner::build_argv(&p.m, &p.path, s, true)));
+                if !allowed {
+                    p.skip = Some("needs sudo; run `maintain sudoers install`".into());
+                }
+            }
+        } else {
+            info!("Some steps need sudo");
+            if sys::sudo_validate() {
+                keepalive = Some(sys::SudoKeepAlive::start());
+            } else {
+                warn!("sudo authentication failed; skipping tasks that need it");
+                for p in plan.iter_mut().filter(|p| p.m.sudo) {
+                    p.skip = Some("sudo authentication failed".into());
+                }
+            }
+        }
+    }
+
+    let mut runner: Box<dyn Runner> = if a.dry_run {
+        Box::new(DryRun { to_stderr: a.json })
+    } else {
+        Box::new(SystemRunner::new(a.verbose))
+    };
+    let bars = !a.dry_run && !a.json && !a.unattended && std::io::stderr().is_terminal();
+    let style = ProgressStyle::with_template(
+        "{spinner:.green} {prefix:.bold} [{elapsed_precise}] [{bar:30.cyan/blue}] {pos}/{len} {msg}",
+    )
+    .map_err(|e| e.to_string())?
+    .progress_chars("=> ");
+
+    let mut reports = Vec::new();
+    for p in &plan {
+        if let Some(why) = &p.skip {
+            warn!("{}: skipped ({why})", p.m.name);
+            reports.push(Report::skipped(&p.m.name, p.m.group, why));
+            continue;
+        }
+        if a.dry_run {
+            if a.json {
+                eprintln!("{}:", p.m.name);
+            } else {
+                println!("{}:", p.m.name);
+            }
+            reports.push(runner::run_manager(
+                &p.m,
+                &p.steps,
+                &p.path,
+                root,
+                runner.as_mut(),
+                |_| {},
+            ));
+            continue;
+        }
+
+        let pb = if bars {
+            let pb = ProgressBar::new(p.steps.len() as u64)
+                .with_style(style.clone())
+                .with_prefix(p.m.name.clone());
+            pb.enable_steady_tick(Duration::from_millis(120));
+            pb
+        } else {
+            ProgressBar::hidden()
+        };
+        runner.attach(&pb);
+
+        let report =
+            runner::run_manager(
+                &p.m,
+                &p.steps,
+                &p.path,
+                root,
+                runner.as_mut(),
+                |event| match event {
+                    Event::Start(label) => {
+                        pb.set_message(label.to_string());
+                        if !bars {
+                            info!("running {label}");
+                        }
+                    }
+                    Event::Done(label, StepResult::Ok, ms) => {
+                        if bars {
+                            pb.println(format!("[+] {label} ({})", fmt_duration(ms)));
+                        } else {
+                            info!("[+] {label} ({})", fmt_duration(ms));
+                        }
+                        pb.inc(1);
+                    }
+                    Event::Done(label, StepResult::Failed(why), _) => {
+                        if bars {
+                            pb.println(format!("[!] {label}"));
+                        }
+                        pb.suspend(|| error!("{label}: {why}"));
+                        pb.inc(1);
+                    }
+                },
+            );
+        pb.finish_and_clear();
+        reports.push(report);
+    }
+    drop(keepalive);
+
+    let findings = if a.dry_run {
+        Vec::new()
+    } else {
+        health::run_all(
+            &ctx.platform,
+            &ctx.health_settings(),
+            previous.map(|r| r.finished),
+        )
+    };
+
+    let exit_code = u8::from(reports.iter().any(Report::is_problem));
+    let record = RunRecord {
+        started,
+        finished: Timestamp::now(),
+        platform: ctx.platform.describe(),
+        unattended: a.unattended,
+        dry_run: a.dry_run,
+        tasks: reports,
+        findings,
+        exit_code,
+    };
+
+    if !a.dry_run {
+        if let Some(dir) = &state_dir {
+            if let Err(e) = state::save(dir, &record, ctx.config.history_keep()) {
+                warn!("could not save run history: {e}");
+            }
+        }
+    }
+
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?
+        );
+    } else if !a.dry_run {
+        print_record(&record, false);
+    }
+
+    let mode = if a.no_notify || a.dry_run {
+        notify::Mode::Never
+    } else {
+        ctx.config.notify.unwrap_or(if a.unattended {
+            notify::Mode::Failure
+        } else {
+            notify::Mode::Never
+        })
+    };
+    if notify::should_notify(mode, &record) {
+        if let Err(e) = notify::send(
+            &ctx.platform,
+            &notify::title(&record),
+            &notify::body(&record),
+        ) {
+            warn!("could not send notification: {e}");
+        }
+    }
+
+    Ok(exit_code)
+}
+
+fn print_list(ctx: &Context, selected: &[Manager]) {
+    println!("Platform: {}\n", ctx.platform.describe());
+    println!("{:<16}{:<10}{:<6}PATH", "TASK", "GROUP", "RUNS");
+    for m in &ctx.all {
+        let runs = if selected.iter().any(|s| s.name == m.name) {
+            "yes"
+        } else {
+            "no"
+        };
+        let path = ctx
+            .locate(m)
+            .map_or_else(|| "not found".into(), |p| p.display().to_string());
+        println!("{:<16}{:<10}{runs:<6}{path}", m.name, m.group.name());
+    }
+}
+
+fn print_record(r: &RunRecord, header: bool) {
+    if header {
+        println!(
+            "Run at {}{}{}, took {}",
+            local(r.started),
+            if r.unattended { " (scheduled)" } else { "" },
+            if r.dry_run { " (dry run)" } else { "" },
+            fmt_duration(r.duration_ms())
+        );
+    }
+    println!("\nSummary");
+    if r.tasks.is_empty() {
+        println!("  nothing ran");
+    }
+    for t in &r.tasks {
+        let status = match &t.skipped {
+            Some(why) => format!("skipped ({why})"),
+            None if t.failed() == 0 => format!("{} ok", t.ok()),
+            None => format!("{} ok, {} failed", t.ok(), t.failed()),
+        };
+        let time = if t.skipped.is_some() {
+            String::new()
+        } else {
+            fmt_duration(t.ms())
+        };
+        println!("  {:<16}{status:<24}{time}", t.name);
+        for s in t.steps.iter().filter(|s| !s.ok) {
+            if let Some(e) = &s.error {
+                println!("      {}: {}", s.command, e.lines().last().unwrap_or(e));
+            }
+        }
+    }
+    let warnings: Vec<&Finding> = r.findings.iter().filter(|f| f.is_warn()).collect();
+    if !warnings.is_empty() {
+        println!("\nNeeds attention");
+        for f in warnings {
+            println!("  ! {}", f.message);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- subcommands
+
+pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String> {
+    let previous = last_run(state::state_dir().as_deref());
+    let mut findings = health::run_all(
+        &ctx.platform,
+        &ctx.health_settings(),
+        previous.map(|r| r.finished),
+    );
+
+    if schedule::backend(&ctx.platform).is_some() {
+        let scheduled = schedule::is_installed(&ctx.platform);
+        findings.push(Finding::ok(
+            "schedule",
+            if scheduled {
+                "scheduled runs installed"
+            } else {
+                "not scheduled (`maintain schedule install`)"
+            },
+        ));
+        if scheduled && !sys::is_root() {
+            let (commands, _) = ctx.sudo_commands();
+            if !commands.is_empty() {
+                let missing = commands.iter().filter(|c| !sys::sudo_allows(c)).count();
+                findings.push(if missing == 0 {
+                    Finding::ok("sudo", "sudoers rule covers scheduled sudo steps")
+                } else {
+                    Finding::warn(
+                        "sudo",
+                        format!(
+                            "{missing} sudo step(s) aren't allowed unattended, so scheduled runs will skip them (`maintain sudoers install`)"
+                        ),
+                    )
+                });
+            }
+        }
+    }
+
+    let warnings: Vec<&Finding> = findings.iter().filter(|f| f.is_warn()).collect();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&findings).map_err(|e| e.to_string())?
+        );
+    } else {
+        for f in &findings {
+            let mark = if f.is_warn() { "!" } else { "✓" };
+            println!("{mark} {:<16}{}", f.check, f.message);
+        }
+    }
+
+    if notify_flag {
+        let (title, body) = if warnings.is_empty() {
+            (
+                "maintain: all good".to_string(),
+                "No problems found".to_string(),
+            )
+        } else {
+            (
+                "maintain: needs attention".to_string(),
+                warnings
+                    .iter()
+                    .map(|f| f.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        notify::send(&ctx.platform, &title, &body)?;
+    }
+    Ok(u8::from(!warnings.is_empty()))
+}
+
+pub fn last(json: bool) -> Result<u8, String> {
+    let Some(r) = last_run(state::state_dir().as_deref()) else {
+        println!("No runs recorded yet.");
+        return Ok(0);
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?
+        );
+    } else {
+        print_record(&r, true);
+    }
+    Ok(0)
+}
+
+pub fn history(n: usize) -> Result<u8, String> {
+    let Some(dir) = state::state_dir() else {
+        return Err("can't find the state directory (HOME not set)".into());
+    };
+    let runs = state::recent(&dir, n);
+    if runs.is_empty() {
+        println!("No runs recorded yet.");
+    }
+    for r in runs {
+        let mut parts = vec![format!("{} ok", r.ok_tasks())];
+        if r.failed_tasks() > 0 {
+            parts.push(format!("{} failed", r.failed_tasks()));
+        }
+        if r.warnings() > 0 {
+            parts.push(format!("{} warning(s)", r.warnings()));
+        }
+        println!(
+            "{}  {:<10} {:<32} {}",
+            local(r.started),
+            if r.unattended { "scheduled" } else { "manual" },
+            parts.join(", "),
+            fmt_duration(r.duration_ms())
+        );
+    }
+    Ok(0)
+}
+
+pub fn schedule_install(
+    ctx: &Context,
+    every: Option<schedule::Frequency>,
+    print: bool,
+) -> Result<u8, String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("can't find this executable: {e}"))?;
+    if exe.components().any(|c| c.as_os_str() == "target") {
+        warn!(
+            "{} looks like a build directory; run `cargo install --path .` and schedule the installed copy",
+            exe.display()
+        );
+    }
+    let log = state::state_dir()
+        .ok_or("can't find the state directory (HOME not set)")?
+        .join("scheduled.log");
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    schedule::install(
+        &ctx.platform,
+        &schedule::InstallOptions {
+            freq: every.or(ctx.config.schedule.frequency).unwrap_or_default(),
+            exe: &exe,
+            path_env: &path_env,
+            log: &log,
+            print,
+        },
+    )?;
+    if !print && !sys::is_root() && !ctx.sudo_commands().0.is_empty() {
+        println!(
+            "Some tasks need sudo. Run `maintain sudoers install` so scheduled runs can do them; otherwise they're skipped."
+        );
+    }
+    Ok(0)
+}
+
+pub fn sudoers_render(ctx: &Context) -> Result<String, String> {
+    let user = sys::user_name().ok_or("can't determine the user name")?;
+    let (commands, dynamic) = ctx.sudo_commands();
+    sudoers::render(&user, &commands, &dynamic)
+}

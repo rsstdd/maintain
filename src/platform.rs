@@ -29,6 +29,8 @@ pub struct Platform {
     pub os: Os,
     pub distro: Option<Distro>,
     pub wsl: bool,
+    /// systemd is the init system (true on most Linux, and WSL with `systemd=true`).
+    pub systemd: bool,
 }
 
 impl Platform {
@@ -46,6 +48,7 @@ impl Platform {
                 os,
                 distro: None,
                 wsl: false,
+                systemd: false,
             };
         }
 
@@ -58,7 +61,34 @@ impl Platform {
                 .map(|s| is_wsl_kernel(&s))
                 .unwrap_or(false);
 
-        Self { os, distro, wsl }
+        let systemd = std::path::Path::new("/run/systemd/system").is_dir();
+
+        Self {
+            os,
+            distro,
+            wsl,
+            systemd,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_linux(os_release: &str, wsl: bool) -> Self {
+        Self {
+            os: Os::Linux,
+            distro: Some(parse_os_release(os_release)),
+            wsl,
+            systemd: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_mac() -> Self {
+        Self {
+            os: Os::Mac,
+            distro: None,
+            wsl: false,
+            systemd: false,
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -149,11 +179,7 @@ mod tests {
 
     #[test]
     fn describe() {
-        let p = Platform {
-            os: Os::Linux,
-            distro: Some(parse_os_release("ID=ubuntu")),
-            wsl: true,
-        };
+        let p = Platform::test_linux("ID=ubuntu", true);
         assert_eq!(p.describe(), "Linux (ubuntu, WSL)");
     }
 }
