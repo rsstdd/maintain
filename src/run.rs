@@ -51,12 +51,64 @@ impl Context {
     }
 
     pub fn locate(&self, m: &Manager) -> Option<PathBuf> {
+        self.find(m).ok().flatten()
+    }
+
+    fn on_path(&self, m: &Manager) -> Option<PathBuf> {
         crate::locate::find(
             &m.program,
             &self.path_var,
             self.platform.wsl,
             m.windows_side,
         )
+    }
+
+    /// `Ok(None)`: not installed. `Err`: installed, but not somewhere it may run
+    /// as root from. Tasks that use sudo only come from root-owned directories,
+    /// whatever PATH says.
+    pub fn find(&self, m: &Manager) -> Result<Option<PathBuf>, String> {
+        if !m.sudo {
+            return Ok(self.on_path(m));
+        }
+        match crate::locate::find_trusted(&m.program) {
+            Ok(p) => Ok(Some(p)),
+            Err(why) => match self.on_path(m) {
+                Some(p) => Err(format!(
+                    "{} found only at {} ({why}); not running it as root",
+                    m.program,
+                    tilde(&p)
+                )),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// `(copy PATH would pick, trusted copy)` for sudo itself and every sudo
+    /// task, where they differ. Something placing a program ahead of the system
+    /// one is a classic way to hijack root.
+    fn shadowed(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut programs: Vec<&str> = vec!["sudo"];
+        programs.extend(
+            self.all
+                .iter()
+                .filter(|m| m.sudo)
+                .map(|m| m.program.as_str()),
+        );
+        let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for prog in programs {
+            let (Ok(trusted), Some(first)) = (
+                crate::locate::find_trusted(prog),
+                crate::locate::find(prog, &self.path_var, self.platform.wsl, false),
+            ) else {
+                continue;
+            };
+            if let Some(copy) = crate::locate::shadowing_copy(&first, &trusted) {
+                if !out.iter().any(|(c, _)| c == &copy) {
+                    out.push((copy, trusted));
+                }
+            }
+        }
+        out
     }
 
     fn health_settings(&self) -> health::Settings {
@@ -86,6 +138,16 @@ impl Context {
             }
         }
         (commands, dynamic)
+    }
+}
+
+/// `~/x` for paths under the home directory.
+fn tilde(p: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() && p.starts_with(&home) => {
+            format!("~/{}", p.strip_prefix(&home).unwrap_or(p).display())
+        }
+        _ => p.display().to_string(),
     }
 }
 
@@ -146,9 +208,21 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     // Locate and work out steps.
     let mut plan = Vec::new();
     for m in selected {
-        let Some(path) = ctx.locate(&m) else {
-            info!("{} not installed, skipping", m.name);
-            continue;
+        let path = match ctx.find(&m) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                info!("{} not installed, skipping", m.name);
+                continue;
+            }
+            Err(why) => {
+                plan.push(Planned {
+                    m,
+                    path: PathBuf::new(),
+                    steps: Vec::new(),
+                    skip: Some(why),
+                });
+                continue;
+            }
         };
         let steps = m.expand(&path);
         if steps.is_empty() {
@@ -166,10 +240,15 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     // sudo: one prompt up front, or (unattended) only what sudoers allows.
     let root = sys::is_root();
     let mut keepalive = None;
-    let needs_sudo = |p: &Planned| p.m.sudo && !root;
+    let needs_sudo = |p: &Planned| p.m.sudo && !root && p.skip.is_none();
+    if !root && sys::sudo_path().is_none() {
+        for p in plan.iter_mut().filter(|p| p.m.sudo && p.skip.is_none()) {
+            p.skip = Some("no root-owned sudo found in /usr/bin or /bin".into());
+        }
+    }
     if !a.dry_run && plan.iter().any(needs_sudo) {
         if a.unattended {
-            for p in plan.iter_mut().filter(|p| p.m.sudo && !root) {
+            for p in plan.iter_mut().filter(|p| needs_sudo(p)) {
                 let allowed = p
                     .steps
                     .iter()
@@ -184,7 +263,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
                 keepalive = Some(sys::SudoKeepAlive::start());
             } else {
                 warn!("sudo authentication failed; skipping tasks that need it");
-                for p in plan.iter_mut().filter(|p| p.m.sudo) {
+                for p in plan.iter_mut().filter(|p| p.m.sudo && p.skip.is_none()) {
                     p.skip = Some("sudo authentication failed".into());
                 }
             }
@@ -412,6 +491,17 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
         &ctx.health_settings(),
         previous.map(|r| r.finished),
     );
+
+    for (copy, trusted) in ctx.shadowed() {
+        findings.push(Finding::warn(
+            "path shadowing",
+            format!(
+                "{} comes before {} on PATH; maintain ignores it for sudo, but check where it came from",
+                tilde(&copy),
+                trusted.display()
+            ),
+        ));
+    }
 
     if schedule::backend(&ctx.platform).is_some() {
         let scheduled = schedule::is_installed(&ctx.platform);

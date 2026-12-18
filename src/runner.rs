@@ -26,7 +26,7 @@ pub trait Runner {
 pub fn build_argv(m: &Manager, program: &Path, args: &[String], root: bool) -> Vec<String> {
     let mut argv = Vec::with_capacity(args.len() + 3);
     if m.sudo && !root {
-        argv.push("sudo".into());
+        argv.push(crate::sys::sudo_program());
         argv.push("-n".into());
     }
     argv.push(program.to_string_lossy().into_owned());
@@ -266,7 +266,7 @@ pub mod tests {
         assert_eq!(
             r.calls[0],
             [
-                "sudo",
+                crate::sys::sudo_program().as_str(),
                 "-n",
                 "/usr/bin/apt-get",
                 "-o",
@@ -274,6 +274,7 @@ pub mod tests {
                 "update"
             ]
         );
+        assert!(r.calls[0][0].starts_with('/'), "sudo by absolute path");
         assert!(r.calls[1].ends_with(&["upgrade".into(), "--with-new-pkgs".into(), "-y".into()]));
         assert!(r.calls[1].contains(&"Dpkg::Options::=--force-confold".into()));
         assert!(!r.calls.iter().flatten().any(|a| a == "dist-upgrade"));
@@ -296,7 +297,7 @@ pub mod tests {
             |_| {},
         );
         assert_eq!(r.calls[0][0], "/usr/bin/apt-get");
-        assert!(!r.calls.iter().flatten().any(|a| a == "sudo"));
+        assert!(!r.calls.iter().flatten().any(|a| a.ends_with("sudo")));
     }
 
     #[test]

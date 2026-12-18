@@ -34,6 +34,15 @@ pub fn render(
     commands: &[Vec<String>],
     uncovered: &[String],
 ) -> Result<String, String> {
+    render_with(user, commands, uncovered, crate::sys::trusted_root_path)
+}
+
+fn render_with(
+    user: &str,
+    commands: &[Vec<String>],
+    uncovered: &[String],
+    trusted: impl Fn(&std::path::Path) -> Result<std::path::PathBuf, String>,
+) -> Result<String, String> {
     if !valid_user(user) {
         return Err(format!(
             "refusing to write a sudoers rule for user name '{user}'"
@@ -47,9 +56,11 @@ pub fn render(
                 argv.join(" ")
             ));
         }
-        if !argv.first().is_some_and(|p| p.starts_with('/')) {
+        let Some(program) = argv.first().filter(|p| p.starts_with('/')) else {
             return Err(format!("`{}` needs an absolute path", argv.join(" ")));
-        }
+        };
+        trusted(std::path::Path::new(program))
+            .map_err(|why| format!("refusing to allow `{program}` as root: {why}"))?;
         let line = argv.iter().map(|a| escape(a)).collect::<Vec<_>>().join(" ");
         if !lines.contains(&line) {
             lines.push(line);
@@ -77,7 +88,10 @@ pub fn render(
 }
 
 fn sudo(args: &[&str]) -> Result<(), String> {
-    let status = Command::new("sudo")
+    if crate::sys::sudo_path().is_none() {
+        return Err("no root-owned sudo found in /usr/bin or /bin".into());
+    }
+    let status = Command::new(crate::sys::sudo_program())
         .args(args)
         .status()
         .map_err(|e| format!("sudo: {e}"))?;
@@ -140,6 +154,18 @@ pub fn remove() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn any_ok(p: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        Ok(p.to_path_buf())
+    }
+
+    fn render(
+        user: &str,
+        commands: &[Vec<String>],
+        uncovered: &[String],
+    ) -> Result<String, String> {
+        render_with(user, commands, uncovered, any_ok)
+    }
+
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }
@@ -173,6 +199,29 @@ mod tests {
         assert!(render("u", &[v(&["relative", "a"])], &[]).is_err());
         assert!(render("u", &[v(&["/p/x", "a b"])], &[]).is_err());
         assert!(render("u", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn refuses_programs_not_owned_by_root() {
+        let user_owned =
+            |p: &std::path::Path| Err(format!("{} is owned by uid 1000, not root", p.display()));
+        let err = render_with(
+            "u",
+            &[v(&["/home/u/.local/bin/apt-get", "update"])],
+            &[],
+            user_owned,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing to allow `/home/u/.local/bin/apt-get` as root"),
+            "{err}"
+        );
+        // And the real check rejects a user-owned file.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("apt-get");
+        fs::write(&fake, "").unwrap();
+        let fake = fake.to_string_lossy().into_owned();
+        assert!(super::render("u", &[vec![fake, "update".into()]], &[]).is_err());
     }
 
     #[cfg(unix)]

@@ -1,5 +1,7 @@
-//! Small wrappers around system commands.
+//! Small wrappers around system commands, and the checks that decide what may
+//! run as root.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,12 +55,73 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Why a path's owner and mode make it unfit to run as root, if they do.
+/// Symlinks are judged by owner only: their own mode bits mean nothing.
+fn untrusted_reason(uid: u32, mode: u32, symlink: bool) -> Option<String> {
+    if uid != 0 {
+        Some(format!("is owned by uid {uid}, not root"))
+    } else if !symlink && mode & 0o022 != 0 {
+        Some(format!(
+            "is writable by non-root users (mode {:o})",
+            mode & 0o7777
+        ))
+    } else {
+        None
+    }
+}
+
+/// `Ok(path)` if `path`, the file it resolves to, and every directory above
+/// either are owned by root and writable only by root. Only such programs are
+/// ever run through sudo, so nothing the user account can write decides what
+/// runs as root.
+#[cfg(unix)]
+pub fn trusted_root_path(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for p in path.ancestors().chain(real.ancestors()) {
+        let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if let Some(why) = untrusted_reason(md.uid(), md.mode(), md.file_type().is_symlink()) {
+            return Err(format!("{} {why}", p.display()));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(not(unix))]
+pub fn trusted_root_path(path: &Path) -> Result<PathBuf, String> {
+    Err(format!(
+        "{}: can't check ownership on this OS",
+        path.display()
+    ))
+}
+
+/// `sudo` itself, from a root-owned directory only: a fake `sudo` earlier on
+/// PATH could otherwise capture the password.
+pub fn sudo_path() -> Option<&'static Path> {
+    static SUDO: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SUDO.get_or_init(|| crate::locate::find_trusted("sudo").ok())
+        .as_deref()
+}
+
+/// The sudo program to run; `sudo_path` should be checked first, so the
+/// fallback only shows up in dry runs on machines without sudo.
+pub fn sudo_program() -> String {
+    sudo_path().map_or_else(
+        || "/usr/bin/sudo".into(),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
 /// Asks for the sudo password once, interactively.
 pub fn sudo_validate() -> bool {
-    Command::new("sudo")
-        .arg("-v")
-        .status()
-        .is_ok_and(|s| s.success())
+    sudo_path().is_some()
+        && Command::new(sudo_program())
+            .arg("-v")
+            .status()
+            .is_ok_and(|s| s.success())
 }
 
 /// True if sudo would run exactly `argv` without asking for a password
@@ -66,7 +129,7 @@ pub fn sudo_validate() -> bool {
 pub fn sudo_allows(argv: &[String]) -> bool {
     let mut args = vec!["-n", "-l"];
     args.extend(argv.iter().map(String::as_str));
-    succeeds("sudo", &args)
+    sudo_path().is_some() && succeeds(&sudo_program(), &args)
 }
 
 /// Refreshes the sudo timestamp every minute so long runs don't hit a password
@@ -86,7 +149,7 @@ impl SudoKeepAlive {
                 thread::sleep(Duration::from_secs(1));
                 ticks += 1;
                 if ticks % 60 == 0 {
-                    succeeds("sudo", &["-n", "-v"]);
+                    succeeds(&sudo_program(), &["-n", "-v"]);
                 }
             }
         });
@@ -131,6 +194,41 @@ pub fn fmt_ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_trust_rules() {
+        assert_eq!(untrusted_reason(0, 0o100755, false), None);
+        assert_eq!(untrusted_reason(0, 0o120777, true), None);
+        assert!(
+            untrusted_reason(1000, 0o100755, false)
+                .unwrap()
+                .contains("uid 1000")
+        );
+        assert!(untrusted_reason(0, 0o40775, false).unwrap().contains("775"));
+        assert!(
+            untrusted_reason(0, 0o41777, false).is_some(),
+            "sticky /tmp-style dirs too"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_paths() {
+        assert!(trusted_root_path(Path::new("/usr/bin/env")).is_ok());
+        assert!(trusted_root_path(Path::new("usr/bin/env")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("apt-get");
+        std::fs::write(&file, "").unwrap();
+        let err = trusted_root_path(&file).unwrap_err();
+        assert!(err.contains("not root"), "{err}");
+
+        // A link in a user directory to a root-owned program is still untrusted:
+        // the user could repoint it.
+        let link = dir.path().join("env");
+        std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
+        assert!(trusted_root_path(&link).is_err());
+    }
 
     #[test]
     fn durations() {
