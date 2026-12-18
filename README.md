@@ -1,11 +1,6 @@
 # maintain
 
-Runs routine package-manager upkeep with a progress bar:
-
-- **Homebrew**: `update`, `upgrade`, `upgrade --cask`, `missing`, `cleanup`, `autoremove`, `doctor`
-- **apt-get**: `update`, `upgrade -y`, `dist-upgrade -y`, `autoremove -y`, `autoclean`
-
-A package manager that isn't on `PATH` is skipped. A failing step is logged and the rest still run. apt-get runs through `sudo` unless you are already root, so expect a password prompt.
+One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
 
 ## Install
 
@@ -15,9 +10,174 @@ cargo install --path .
 
 Requires Rust 1.85 or newer.
 
+## Quick start
+
+```sh
+maintain                     # update, clean up, check health
+maintain --list              # what it found on this machine
+maintain doctor              # health checks only
+
+# set-and-forget
+maintain sudoers install     # let scheduled runs do the steps that need sudo
+maintain schedule install    # run weekly (systemd timer, launchd, or Task Scheduler)
+maintain last                # what happened last time
+```
+
+## Tasks
+
+Tasks are grouped. Tools that aren't installed are skipped.
+
+**updates**
+
+| Task | Runs on | sudo | Steps |
+| --- | --- | --- | --- |
+| `apt` | Debian, Ubuntu and derivatives | yes | update, upgrade, dist-upgrade, autoremove, autoclean |
+| `dnf` | Fedora, RHEL, CentOS | yes | upgrade --refresh, autoremove, clean packages |
+| `pacman` | Arch and derivatives | yes | -Syu, -Sc |
+| `zypper` | openSUSE, SUSE | yes | refresh, update |
+| `brew` | macOS, Linux | no | update, upgrade, upgrade --cask (macOS), missing, cleanup, autoremove, doctor |
+| `snap` | Linux | yes | refresh |
+| `flatpak` | Linux | no | update, uninstall --unused |
+| `mas` | macOS | no | upgrade (App Store apps) |
+| `softwareupdate` | macOS | no | -l (lists OS updates; installing them stays manual) |
+
+**dev**
+
+| Task | Steps |
+| --- | --- |
+| `rustup` | update |
+| `cargo-update` | `cargo install-update -a` (needs the cargo-update crate) |
+| `pipx` | upgrade-all |
+| `uv-tools` | `uv tool upgrade --all` |
+| `npm-global` | `npm update -g` |
+| `gh-extensions` | `gh extension upgrade --all` |
+| `mise` | upgrade |
+| `asdf` | plugin update --all |
+| `nix` | `nix profile upgrade --all` (**opt-in**: Nix setups vary) |
+
+**cleanup**
+
+| Task | Runs on | sudo | Steps |
+| --- | --- | --- | --- |
+| `journal` | Linux with systemd | yes | `journalctl --vacuum-time=4w` |
+| `snap-revisions` | Linux | yes | removes disabled (old) snap revisions |
+| `uv-cache` | all | no | `uv cache prune` |
+| `pip-cache` | all | no | `pip3 cache purge` |
+| `npm-cache` | all | no | `npm cache verify` |
+| `cargo-cache` | all | no | `cargo cache --autoclean` (needs the cargo-cache crate) |
+| `docker-prune` | all | no | `docker system prune -f` if Docker is running (never removes volumes) |
+| `fstrim` | WSL | yes | `fstrim -v /`, so the WSL disk image can give space back to Windows |
+
+**windows** (WSL only, **opt-in**)
+
+| Task | Steps |
+| --- | --- |
+| `winget` | `winget.exe upgrade --all` (Windows apps; may show UAC prompts) |
+| `wsl-update` | `wsl.exe --update` (WSL itself) |
+
+## Usage
+
+```sh
+maintain --dry-run             # print the commands without running them
+maintain -v                    # stream each command's output live
+maintain --only apt,cleanup    # just these tasks or groups
+maintain --with windows,nix    # defaults plus these opt-in ones
+maintain --skip docker-prune   # everything except these
+maintain --json                # machine-readable run record on stdout
+maintain --unattended          # never prompt (what the schedule runs)
+```
+
+If a step needs sudo, you're asked for your password once at the start. A failed step is logged and the rest still run. The summary shows how long each task took, and a **Needs attention** list from the health checks.
+
+Exit codes: `0` all tasks succeeded, `1` a task failed or was skipped (for `doctor`: a warning was found), `2` bad flags or config, `3` another run is already in progress.
+
+## Health checks
+
+Run after every run, or on their own with `maintain doctor` (`--json`, `--notify`).
+
+| Check | Where |
+| --- | --- |
+| Restart needed | Debian/Ubuntu (`/var/run/reboot-required`), Fedora (`needs-restarting -r`), Arch (running kernel removed). On WSL it suggests `wsl.exe --shutdown` |
+| Disk space | `/`, your home, and `C:` on WSL; warns at 85% |
+| Failed services | system and user systemd units |
+| Firmware updates | `fwupdmgr` on Linux (not WSL) |
+| Time Machine | macOS; warns if the last backup is over 7 days old |
+| WSL disk image | warns when `ext4.vhdx` is much larger than the data in it, and how to compact it |
+| Last run | warns if maintain hasn't run in 14 days |
+| Sudoers coverage | warns if scheduled runs can't do some sudo steps |
+
+## Scheduling
+
+```sh
+maintain schedule install                 # weekly, Sunday ~10:00
+maintain schedule install --every daily   # or monthly
+maintain schedule install --print         # show what would be installed
+maintain schedule status
+maintain schedule remove
+```
+
+| Platform | Uses |
+| --- | --- |
+| Linux, WSL with systemd | user timer in `~/.config/systemd/user/` (catches up after downtime, randomized by up to 1h) |
+| macOS | LaunchAgent `~/Library/LaunchAgents/com.github.rsstdd.maintain.plist`; output goes to `~/.local/state/maintain/scheduled.log` |
+| WSL without systemd | Windows Task Scheduler job running `wsl.exe -d <distro> -- maintain --unattended` |
+
+The schedule runs the installed binary with the `PATH` you had at install time, so install with `cargo install --path .` first. On Linux, user timers only fire while you're logged in unless you run `loginctl enable-linger`. On WSL, the timer only fires while the distro is running.
+
+Scheduled runs send a desktop notification when something fails or needs attention (notify-send on Linux, Notification Center on macOS, a Windows toast on WSL).
+
+### sudo for scheduled runs
+
+A scheduled run can't type a password. `maintain sudoers install` writes `/etc/sudoers.d/maintain`, which allows exactly the commands maintain runs, with the same paths and arguments, and nothing else. The file is checked with `visudo -c` before it's installed. See it first with `maintain sudoers print`, and remove it with `maintain sudoers remove`. Re-run `install` after changing steps in your config.
+
+Steps whose arguments are only known at run time (removing specific old snap revisions) aren't covered, so they only happen when you run maintain yourself.
+
+## History
+
+Each run is saved to `~/.local/state/maintain/runs/` (or `$XDG_STATE_HOME/maintain/runs/`). The last 50 are kept.
+
+```sh
+maintain last            # the most recent run (--json for the raw record)
+maintain history -n 20   # one line per run
+```
+
+## WSL notes
+
+WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`) inside it.
+
+## Config
+
+Optional, at `$XDG_CONFIG_HOME/maintain/config.toml` (default `~/.config/maintain/config.toml`, on macOS too). Use `--config <path>` to point elsewhere. Task names from any platform are accepted, so one file can be shared across machines.
+
+```toml
+notify = "failure"          # always | failure | never (default: failure when scheduled, never by hand)
+disk_warn_percent = 85
+stale_after_days = 14
+history_keep = 50
+
+[schedule]
+frequency = "weekly"        # daily | weekly | monthly
+
+[managers.docker-prune]
+enabled = false
+
+[managers.winget]
+enabled = true              # always include Windows apps on WSL
+
+[managers.apt]
+steps = [["update"], ["full-upgrade", "-y"]]
+
+[[custom]]
+name = "tldr"
+program = "tldr"
+group = "dev"               # updates (default) | dev | cleanup | windows
+steps = [["--update"]]
+# sudo = false, enabled = true, windows_side = false are the defaults
+```
+
 ## Logging
 
-| Variable        | Default  | Purpose                                   |
-| --------------- | -------- | ----------------------------------------- |
-| `MY_LOG_LEVEL`  | `info`   | Log filter (`error`, `warn`, `info`, ...) |
-| `MY_LOG_STYLE`  | `always` | Color output (`always`, `auto`, `never`)  |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MY_LOG_LEVEL` | `info` | Log filter (`error`, `warn`, `info`, ...) |
+| `MY_LOG_STYLE` | `auto` | Color output (`always`, `auto`, `never`) |
