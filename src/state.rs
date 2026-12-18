@@ -103,7 +103,7 @@ impl RunRecord {
     }
 
     pub fn failed_tasks(&self) -> usize {
-        self.tasks.len() - self.ok_tasks()
+        self.tasks.iter().filter(|t| t.is_problem()).count()
     }
 
     pub fn warnings(&self) -> usize {

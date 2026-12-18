@@ -1,6 +1,6 @@
 # maintain
 
-One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
+One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup, and on WSL, Windows Defender, Windows Update, crashes and drive health). Run it by hand, or schedule it and forget about it.
 
 ## Install
 
@@ -48,12 +48,14 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | `rustup` | update |
 | `cargo-update` | `cargo install-update -a` (needs the cargo-update crate) |
 | `pipx` | upgrade-all |
-| `uv-tools` | `uv tool upgrade --all` |
-| `npm-global` | `npm update -g` |
-| `gh-extensions` | `gh extension upgrade --all` |
+| `uv-tools` | `uv tool upgrade --all`, skipping releases under 3 days old |
+| `npm-global` | `npm update -g --ignore-scripts`, skipping releases under 3 days old (npm 11.10+) |
+| `gh-extensions` | `gh extension upgrade --all` (**opt-in**: extensions come straight from git repos) |
 | `mise` | upgrade |
-| `asdf` | plugin update --all |
+| `asdf` | plugin update --all (**opt-in**: plugins come straight from git repos) |
 | `nix` | `nix profile upgrade --all` (**opt-in**: Nix setups vary) |
+
+Most attacks through npm or PyPI packages spread within hours of a bad release, before it's pulled. So dev tools that can skip brand-new releases do (`release_age_days`, default 3), and scheduled runs only install dev tools that can: npm, uv tools, and rustup (whose releases are signed). The rest (pipx, cargo-update, mise, and any opt-in ones) are left for runs you start yourself, and the scheduled run reports how many updates are waiting.
 
 **cleanup**
 
@@ -74,6 +76,12 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | --- | --- |
 | `winget` | `winget.exe upgrade --all` (Windows apps; may show UAC prompts) |
 | `wsl-update` | `wsl.exe --update` (WSL itself) |
+| `store-apps` | `store.exe updates --apply true` (Microsoft Store apps, which winget doesn't update) |
+| `defender-signatures` | `Update-MpSignature` (Microsoft Defender virus definitions) |
+| `defender-scan` | a Defender quick scan, only if the last one is a week old (takes a few minutes) |
+| `windows-temp` | deletes files in your Windows temp folder untouched for 7 days, and old folders left empty; skips files in use and never follows junctions or links out of the folder |
+
+All of these run as your Windows user without admin rights. `maintain --with windows` runs them all.
 
 ## Usage
 
@@ -111,6 +119,14 @@ Run after every run, or on their own with `maintain doctor` (`--json`, `--notify
 | Ollama | lists loaded models; warns when one is kept in memory forever |
 | VMs | lists running VirtualBox, libvirt, Multipass, Parallels and UTM VMs |
 | Windows side (WSL) | Windows free memory and how much WSL is using; running Hyper-V VMs (warns after a week); other running WSL distros |
+| Windows Defender (WSL) | warns when real-time or tamper protection is off, definitions are over 3 days old, there's been no quick scan in 7 days, or a threat was found in the last 30 days; if another antivirus has replaced Defender, says so instead |
+| Windows Update (WSL) | warns when Windows needs a restart to finish updates, nothing has installed in 40 days, or Windows has been up over 14 days (Shut down doesn't fully restart with Fast Startup on) |
+| Windows stability (WSL) | from the last 7 days of event logs: blue screens, repeated unexpected shutdowns, any app crashing 5+ times, and disk or file system errors |
+| Windows drives (WSL) | space on every fixed drive besides `C:`, and drives whose health isn't "Healthy" |
+| Windows processes (WSL) | like Processes above, for Windows apps; otherwise lists the largest |
+| Windows services (WSL) | automatic services that stopped with an error |
+| Windows clutter (WSL) | how much the Recycle Bin holds, and a leftover `Windows.old` |
+| Battery (WSL) | warns when the battery holds under 70% of its original capacity |
 | Last run | warns if maintain hasn't run in 14 days |
 | Sudoers coverage | warns if scheduled runs can't do some sudo steps |
 
@@ -136,7 +152,7 @@ Scheduled runs send a desktop notification when something fails or needs attenti
 
 ### sudo for scheduled runs
 
-A scheduled run can't type a password. `maintain sudoers install` writes `/etc/sudoers.d/maintain`, which allows exactly the commands maintain runs, with the same paths and arguments, and nothing else. The file is checked with `visudo -c` before it's installed. See it first with `maintain sudoers print`, and remove it with `maintain sudoers remove`. Re-run `install` after changing steps in your config.
+A scheduled run can't type a password. `maintain sudoers install` writes `/etc/sudoers.d/maintain`, which allows exactly the commands maintain runs, with the same paths and arguments, and nothing else. The file is checked with `visudo -c` before it's installed. See it first with `maintain sudoers print`, and remove it with `maintain sudoers remove`. Re-run `install` after maintain or your installed tools change.
 
 Steps whose arguments are only known at run time (removing specific old snap revisions) aren't covered, so they only happen when you run maintain yourself.
 
@@ -151,7 +167,9 @@ maintain history -n 20   # one line per run
 
 ## WSL notes
 
-WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`) inside it.
+WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`, `powershell.exe`) inside it.
+
+Windows checks and tasks run through `powershell.exe` as your Windows user, without admin rights. The checks only read; together they add a few seconds to `maintain doctor`, run alongside the other checks.
 
 ## Config
 
@@ -164,6 +182,9 @@ stale_after_days = 14
 docker_volume_warn = 50
 history_keep = 50
 
+release_age_days = 3        # dev tools skip releases younger than this (0: off)
+npm_ignore_scripts = true   # npm global updates run no install scripts
+
 [schedule]
 frequency = "weekly"        # daily | weekly | monthly
 
@@ -173,16 +194,27 @@ enabled = false
 [managers.winget]
 enabled = true              # always include Windows apps on WSL
 
-[managers.apt]
-steps = [["update"], ["full-upgrade", "-y"]]
+[managers.uv-cache]
+steps = [["cache", "clean"]]  # tasks that run as root (apt, snap, journal...) can be turned off, not changed
 
 [[custom]]
 name = "tldr"
 program = "tldr"
 group = "dev"               # updates (default) | dev | cleanup | windows
 steps = [["--update"]]
-# sudo = false, enabled = true, windows_side = false are the defaults
+# enabled = true, windows_side = false are the defaults; custom tasks can't use sudo
 ```
+
+## Security
+
+maintain runs unattended and sometimes as root, so it's built so that nothing your user account can write decides what runs as root, and text from other programs is never run as code.
+
+- **sudo only for root-owned programs.** Tasks that need sudo, and `sudo` itself, are found only in `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` and `/snap/bin`, whatever your `PATH` says, and only if the program and every folder above it are owned by root and writable only by root. A copy found only somewhere else (say a fake `apt-get` in `~/.local/bin`) is skipped with the reason. `maintain doctor` warns when such a copy comes first on your `PATH`.
+- **A tight sudoers rule.** `maintain sudoers install` allows exactly the commands maintain runs and refuses programs that aren't root-owned. `maintain doctor` warns if the installed rule allows anything more.
+- **The config can't widen root.** It can turn tasks that run as root off, but not change their steps, and custom tasks can't use sudo. maintain refuses a config file or folder that another user owns or can write.
+- **Dev tools wait for releases to settle.** npm and uv tools skip releases under 3 days old, and npm runs no install scripts; see [Tasks](#tasks). Scheduled runs install only dev tools that can do this, and report the rest.
+- **Windows system programs at fixed paths.** `powershell.exe`, `wsl.exe` and `schtasks.exe` are used only from `C:\Windows\System32`, which needs admin to change. `winget` and `store.exe` live in your own `WindowsApps` folder by design.
+- **Untrusted text stays text.** Notifications get their text as data, never as part of a script, and control characters in findings (from process, container or app names) are replaced before they're printed.
 
 ## Logging
 

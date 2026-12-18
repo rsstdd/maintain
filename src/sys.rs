@@ -1,5 +1,7 @@
-//! Small wrappers around system commands.
+//! Small wrappers around system commands, and the checks that decide what may
+//! run as root.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,12 +55,73 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Why a path's owner and mode make it unfit to run as root, if they do.
+/// Symlinks are judged by owner only: their own mode bits mean nothing.
+fn untrusted_reason(uid: u32, mode: u32, symlink: bool) -> Option<String> {
+    if uid != 0 {
+        Some(format!("is owned by uid {uid}, not root"))
+    } else if !symlink && mode & 0o022 != 0 {
+        Some(format!(
+            "is writable by non-root users (mode {:o})",
+            mode & 0o7777
+        ))
+    } else {
+        None
+    }
+}
+
+/// `Ok(path)` if `path`, the file it resolves to, and every directory above
+/// either are owned by root and writable only by root. Only such programs are
+/// ever run through sudo, so nothing the user account can write decides what
+/// runs as root.
+#[cfg(unix)]
+pub fn trusted_root_path(path: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for p in path.ancestors().chain(real.ancestors()) {
+        let md = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if let Some(why) = untrusted_reason(md.uid(), md.mode(), md.file_type().is_symlink()) {
+            return Err(format!("{} {why}", p.display()));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(not(unix))]
+pub fn trusted_root_path(path: &Path) -> Result<PathBuf, String> {
+    Err(format!(
+        "{}: can't check ownership on this OS",
+        path.display()
+    ))
+}
+
+/// `sudo` itself, from a root-owned directory only: a fake `sudo` earlier on
+/// PATH could otherwise capture the password.
+pub fn sudo_path() -> Option<&'static Path> {
+    static SUDO: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SUDO.get_or_init(|| crate::locate::find_trusted("sudo").ok())
+        .as_deref()
+}
+
+/// The sudo program to run; `sudo_path` should be checked first, so the
+/// fallback only shows up in dry runs on machines without sudo.
+pub fn sudo_program() -> String {
+    sudo_path().map_or_else(
+        || "/usr/bin/sudo".into(),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
 /// Asks for the sudo password once, interactively.
 pub fn sudo_validate() -> bool {
-    Command::new("sudo")
-        .arg("-v")
-        .status()
-        .is_ok_and(|s| s.success())
+    sudo_path().is_some()
+        && Command::new(sudo_program())
+            .arg("-v")
+            .status()
+            .is_ok_and(|s| s.success())
 }
 
 /// True if sudo would run exactly `argv` without asking for a password
@@ -66,7 +129,7 @@ pub fn sudo_validate() -> bool {
 pub fn sudo_allows(argv: &[String]) -> bool {
     let mut args = vec!["-n", "-l"];
     args.extend(argv.iter().map(String::as_str));
-    succeeds("sudo", &args)
+    sudo_path().is_some() && succeeds(&sudo_program(), &args)
 }
 
 /// Refreshes the sudo timestamp every minute so long runs don't hit a password
@@ -86,7 +149,7 @@ impl SudoKeepAlive {
                 thread::sleep(Duration::from_secs(1));
                 ticks += 1;
                 if ticks % 60 == 0 {
-                    succeeds("sudo", &["-n", "-v"]);
+                    succeeds(&sudo_program(), &["-n", "-v"]);
                 }
             }
         });
@@ -104,6 +167,73 @@ impl Drop for SudoKeepAlive {
             let _ = h.join();
         }
     }
+}
+
+/// Programs under `C:\\Windows\\System32`, which only Windows admins can write.
+pub const POWERSHELL: &str = "WindowsPowerShell/v1.0/powershell.exe";
+pub const WSL: &str = "wsl.exe";
+pub const SCHTASKS: &str = "schtasks.exe";
+
+/// Mount points of Windows drives in `/proc/mounts` (WSL mounts them over 9p
+/// with `aname=drvfs`, or as `drvfs`), `/mnt/c` first.
+pub fn parse_windows_mounts(mounts: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = mounts
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (_, point, fstype, opts) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            (fstype == "drvfs" || opts.split([',', ';']).any(|o| o == "aname=drvfs"))
+                .then(|| PathBuf::from(point.replace("\\040", " ")))
+        })
+        .collect();
+    out.sort_by_key(|p| p != Path::new("/mnt/c"));
+    out
+}
+
+/// `C:\\Windows\\System32` as seen from WSL.
+fn windows_system32() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        parse_windows_mounts(&mounts)
+            .into_iter()
+            .map(|m| m.join("Windows/System32"))
+            .find(|d| d.is_dir())
+    })
+    .as_deref()
+}
+
+/// A Windows system program at its fixed path, never looked up on PATH, where
+/// any folder the Windows user can write could stand in for it.
+pub fn windows_exe(rel: &str) -> Option<PathBuf> {
+    windows_system32()
+        .map(|d| d.join(rel))
+        .filter(|p| p.is_file())
+}
+
+/// `windows_exe` as a program name to run; a path that won't start if Windows
+/// isn't reachable, so callers just see the command fail.
+pub fn win(rel: &str) -> String {
+    windows_exe(rel).map_or_else(
+        || format!("/mnt/c/Windows/System32/{rel}"),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
+/// Replaces control characters (escape sequences, carriage returns, bells,
+/// C1 controls) with `?`, so text that came from other programs, such as
+/// process, container or app names, can't drive the terminal. Newlines and
+/// tabs are kept.
+pub fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// `2m14s`, `12s`, `0.4s`.
@@ -131,6 +261,67 @@ pub fn fmt_ago(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_trust_rules() {
+        assert_eq!(untrusted_reason(0, 0o100755, false), None);
+        assert_eq!(untrusted_reason(0, 0o120777, true), None);
+        assert!(
+            untrusted_reason(1000, 0o100755, false)
+                .unwrap()
+                .contains("uid 1000")
+        );
+        assert!(untrusted_reason(0, 0o40775, false).unwrap().contains("775"));
+        assert!(
+            untrusted_reason(0, 0o41777, false).is_some(),
+            "sticky /tmp-style dirs too"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_paths() {
+        assert!(trusted_root_path(Path::new("/usr/bin/env")).is_ok());
+        assert!(trusted_root_path(Path::new("usr/bin/env")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("apt-get");
+        std::fs::write(&file, "").unwrap();
+        let err = trusted_root_path(&file).unwrap_err();
+        assert!(err.contains("not root"), "{err}");
+
+        // A link in a user directory to a root-owned program is still untrusted:
+        // the user could repoint it.
+        let link = dir.path().join("env");
+        std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
+        assert!(trusted_root_path(&link).is_err());
+    }
+
+    #[test]
+    fn windows_mounts() {
+        let mounts = "drivers /usr/lib/wsl/drivers 9p ro,aname=drivers;fmask=222 0 0\n\
+            D:\\134 /mnt/d 9p rw,noatime,aname=drvfs;path=D:\\;uid=1000 0 0\n\
+            C:\\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000 0 0\n\
+            X: /mnt/my\\040drive drvfs rw 0 0\n\
+            /dev/sdc / ext4 rw 0 0\n";
+        assert_eq!(
+            parse_windows_mounts(mounts),
+            [
+                PathBuf::from("/mnt/c"),
+                PathBuf::from("/mnt/d"),
+                PathBuf::from("/mnt/my drive")
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitizing() {
+        assert_eq!(
+            sanitize("a\x1b[31mred\x1b[0m\r\x07\u{9b}b"),
+            "a?[31mred?[0m???b"
+        );
+        assert_eq!(sanitize("line\nnext\ttab ’ok’"), "line\nnext\ttab ’ok’");
+    }
 
     #[test]
     fn durations() {

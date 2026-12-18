@@ -12,6 +12,7 @@ mod schedule;
 mod state;
 mod sudoers;
 mod sys;
+mod windows;
 
 use std::process::ExitCode;
 

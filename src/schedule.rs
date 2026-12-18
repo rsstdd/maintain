@@ -267,7 +267,7 @@ pub fn install(p: &Platform, o: &InstallOptions) -> Result<(), String> {
                 return Ok(());
             }
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run("schtasks.exe", &refs)?;
+            run(&crate::sys::win(crate::sys::SCHTASKS), &refs)?;
         }
     }
     println!(
@@ -297,7 +297,10 @@ pub fn remove(p: &Platform) -> Result<(), String> {
                 .status();
             let _ = fs::remove_file(plist_path()?);
         }
-        Backend::TaskScheduler => run("schtasks.exe", &["/Delete", "/F", "/TN", TASK_NAME])?,
+        Backend::TaskScheduler => run(
+            &crate::sys::win(crate::sys::SCHTASKS),
+            &["/Delete", "/F", "/TN", TASK_NAME],
+        )?,
     }
     println!("Schedule removed.");
     Ok(())
@@ -307,9 +310,10 @@ pub fn is_installed(p: &Platform) -> bool {
     match backend(p) {
         Some(Backend::Systemd) => systemd_dir().is_ok_and(|d| d.join("maintain.timer").exists()),
         Some(Backend::Launchd) => plist_path().is_ok_and(|p| p.exists()),
-        Some(Backend::TaskScheduler) => {
-            crate::sys::succeeds("schtasks.exe", &["/Query", "/TN", TASK_NAME])
-        }
+        Some(Backend::TaskScheduler) => crate::sys::succeeds(
+            &crate::sys::win(crate::sys::SCHTASKS),
+            &["/Query", "/TN", TASK_NAME],
+        ),
         None => false,
     }
 }
@@ -338,7 +342,7 @@ pub fn status(p: &Platform) -> Result<(), String> {
                 .status();
         }
         Backend::TaskScheduler => {
-            let _ = Command::new("schtasks.exe")
+            let _ = Command::new(crate::sys::win(crate::sys::SCHTASKS))
                 .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
                 .status();
         }
