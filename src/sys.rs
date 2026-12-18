@@ -169,6 +169,22 @@ impl Drop for SudoKeepAlive {
     }
 }
 
+/// Replaces control characters (escape sequences, carriage returns, bells,
+/// C1 controls) with `?`, so text that came from other programs, such as
+/// process, container or app names, can't drive the terminal. Newlines and
+/// tabs are kept.
+pub fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// `2m14s`, `12s`, `0.4s`.
 pub fn fmt_duration(ms: u64) -> String {
     let secs = ms / 1000;
@@ -228,6 +244,15 @@ mod tests {
         let link = dir.path().join("env");
         std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
         assert!(trusted_root_path(&link).is_err());
+    }
+
+    #[test]
+    fn sanitizing() {
+        assert_eq!(
+            sanitize("a\x1b[31mred\x1b[0m\r\x07\u{9b}b"),
+            "a?[31mred?[0m???b"
+        );
+        assert_eq!(sanitize("line\nnext\ttab ’ok’"), "line\nnext\ttab ’ok’");
     }
 
     #[test]
