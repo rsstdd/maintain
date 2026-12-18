@@ -48,6 +48,7 @@ impl Finding {
 pub struct Settings {
     pub disk_warn_percent: u8,
     pub stale_after_days: u32,
+    pub docker_volume_warn: usize,
 }
 
 pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<Finding> {
@@ -58,6 +59,7 @@ pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<F
     out.extend(firmware(p));
     out.extend(time_machine(p));
     out.extend(wsl_disk_image(p));
+    out.extend(docker_volumes(s.docker_volume_warn));
     out.push(last_run_age(last_run, s.stale_after_days, Timestamp::now()));
     out
 }
@@ -337,6 +339,45 @@ pub fn vhdx_finding(vhdx_bytes: u64, used_bytes: u64) -> Finding {
     }
 }
 
+// ---------------------------------------------------------------- Docker volumes
+
+/// Anonymous volumes (64-hex names) in `docker volume ls -q --filter dangling=true`
+/// output. Named volumes are left out: they're usually deliberate.
+pub fn count_anonymous_volumes(out: &str) -> usize {
+    out.lines()
+        .map(str::trim)
+        .filter(|n| n.len() == 64 && n.chars().all(|c| c.is_ascii_hexdigit()))
+        .count()
+}
+
+/// Unused anonymous volumes pile up when containers that declare a volume
+/// (Postgres, MySQL, …) are removed with `docker rm` instead of `docker rm -v`.
+/// maintain never deletes volumes itself, since they can hold data.
+pub fn docker_volume_finding(unused: usize, warn_at: usize) -> Finding {
+    if unused >= warn_at {
+        Finding::warn(
+            "docker volumes",
+            format!(
+                "{unused} unused anonymous Docker volumes; check nothing needs them, then `docker volume prune`. Something is likely removing containers without `-v`"
+            ),
+        )
+    } else {
+        Finding::ok(
+            "docker volumes",
+            format!("{unused} unused anonymous Docker volumes"),
+        )
+    }
+}
+
+fn docker_volumes(warn_at: usize) -> Option<Finding> {
+    // Skip quietly if Docker isn't installed or the daemon isn't running.
+    let (code, out) = sys::output(
+        "docker",
+        &["volume", "ls", "-q", "--filter", "dangling=true"],
+    )?;
+    (code == 0).then(|| docker_volume_finding(count_anonymous_volumes(&out), warn_at))
+}
+
 // ---------------------------------------------------------------- last run
 
 pub fn last_run_age(last: Option<Timestamp>, stale_days: u32, now: Timestamp) -> Finding {
@@ -425,6 +466,20 @@ C:\\             1997042684 1265421584 731621100      64% /mnt/c
         assert!(vhdx_finding(300 * G, 100 * G).is_warn());
         assert!(!vhdx_finding(110 * G, 100 * G).is_warn());
         assert!(!vhdx_finding(12 * G, 4 * G).is_warn()); // ratio high, but < 10 GiB to gain
+    }
+
+    #[test]
+    fn docker_volume_counting() {
+        let hex = "a".repeat(64);
+        let out = format!(
+            "{hex}\n{}\nvscode\npg_data\n\n",
+            "0123456789abcdef".repeat(4)
+        );
+        assert_eq!(count_anonymous_volumes(&out), 2);
+        assert_eq!(count_anonymous_volumes(""), 0);
+        assert!(!docker_volume_finding(49, 50).is_warn());
+        let w = docker_volume_finding(18_097, 50);
+        assert!(w.is_warn() && w.message.starts_with("18097 unused"));
     }
 
     #[test]

@@ -103,6 +103,7 @@ Run after every run, or on their own with `maintain doctor` (`--json`, `--notify
 | Firmware updates | `fwupdmgr` on Linux (not WSL) |
 | Time Machine | macOS; warns if the last backup is over 7 days old |
 | WSL disk image | warns when `ext4.vhdx` is much larger than the data in it, and how to compact it |
+| Docker volumes | warns at 50+ unused anonymous volumes (a sign something removes containers without `-v`); maintain never deletes volumes itself |
 | Last run | warns if maintain hasn't run in 14 days |
 | Sudoers coverage | warns if scheduled runs can't do some sudo steps |
 
@@ -153,6 +154,7 @@ Optional, at `$XDG_CONFIG_HOME/maintain/config.toml` (default `~/.config/maintai
 notify = "failure"          # always | failure | never (default: failure when scheduled, never by hand)
 disk_warn_percent = 85
 stale_after_days = 14
+docker_volume_warn = 50
 history_keep = 50
 
 [schedule]
