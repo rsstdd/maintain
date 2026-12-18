@@ -92,7 +92,9 @@ fn sudo(args: &[&str]) -> Result<(), String> {
 pub fn install(contents: &str) -> Result<(), String> {
     let tmp = std::env::temp_dir().join(format!("maintain-sudoers-{}", std::process::id()));
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        // A fresh file only we can write: fails if something already sits at this
+        // path, so nobody can swap the contents between `visudo -c` and `install`.
+        let mut f = private_new_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(contents.as_bytes())
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
     }
@@ -108,6 +110,24 @@ pub fn install(contents: &str) -> Result<(), String> {
     result?;
     println!("Installed {PATH}");
     Ok(())
+}
+
+#[cfg(unix)]
+fn private_new_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn private_new_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 pub fn remove() -> Result<(), String> {
@@ -153,6 +173,20 @@ mod tests {
         assert!(render("u", &[v(&["relative", "a"])], &[]).is_err());
         assert!(render("u", &[v(&["/p/x", "a b"])], &[]).is_err());
         assert!(render("u", &[], &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_is_private_and_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rule");
+        drop(private_new_file(&p).unwrap());
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(private_new_file(&p).is_err());
     }
 
     #[test]

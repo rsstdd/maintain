@@ -169,6 +169,21 @@ impl Report {
     }
 }
 
+/// Human-readable step label: the task name and its arguments, without
+/// `-o <option>` pairs (apt's tuning flags) to keep summaries short.
+pub fn label(name: &str, args: &[String]) -> String {
+    let mut shown = vec![name];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-o" {
+            it.next();
+        } else {
+            shown.push(a);
+        }
+    }
+    shown.join(" ")
+}
+
 /// Runs `steps` for `m`, continuing past failures.
 pub fn run_manager(
     m: &Manager,
@@ -185,11 +200,7 @@ pub fn run_manager(
         skipped: None,
     };
     for args in steps {
-        let label = if args.is_empty() {
-            m.name.clone()
-        } else {
-            format!("{} {}", m.name, args.join(" "))
-        };
+        let label = label(&m.name, args);
         on_event(Event::Start(&label));
         let start = Instant::now();
         let result = runner.run(&build_argv(m, program, args, root));
@@ -248,13 +259,23 @@ pub mod tests {
             &mut r,
             |_| {},
         );
-        assert_eq!(r.calls[0], ["sudo", "-n", "/usr/bin/apt-get", "update"]);
         assert_eq!(
-            r.calls[1],
-            ["sudo", "-n", "/usr/bin/apt-get", "upgrade", "-y"]
+            r.calls[0],
+            [
+                "sudo",
+                "-n",
+                "/usr/bin/apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=600",
+                "update"
+            ]
         );
-        assert_eq!(r.calls.len(), 5);
-        assert_eq!((report.ok(), report.failed()), (5, 0));
+        assert!(r.calls[1].ends_with(&["upgrade".into(), "--with-new-pkgs".into(), "-y".into()]));
+        assert!(r.calls[1].contains(&"Dpkg::Options::=--force-confold".into()));
+        assert!(!r.calls.iter().flatten().any(|a| a == "dist-upgrade"));
+        assert_eq!(r.calls.len(), 4);
+        assert_eq!((report.ok(), report.failed()), (4, 0));
+        assert_eq!(report.steps[1].command, "apt upgrade --with-new-pkgs -y");
         assert_eq!(report.group, Group::Updates);
     }
 
@@ -270,7 +291,8 @@ pub mod tests {
             &mut r,
             |_| {},
         );
-        assert_eq!(r.calls[0], ["/usr/bin/apt-get", "update"]);
+        assert_eq!(r.calls[0][0], "/usr/bin/apt-get");
+        assert!(!r.calls.iter().flatten().any(|a| a == "sudo"));
     }
 
     #[test]
@@ -286,10 +308,17 @@ pub mod tests {
                 done += 1;
             }
         });
-        assert_eq!((report.ok(), report.failed(), done), (4, 1, 5));
+        assert_eq!((report.ok(), report.failed(), done), (3, 1, 4));
         assert_eq!(report.steps[0].error.as_deref(), Some("boom"));
         assert!(report.is_problem());
         assert!(Report::skipped("x", Group::Dev, "why").is_problem());
+    }
+
+    #[test]
+    fn labels_hide_apt_options() {
+        let args: Vec<String> = ["-o", "A=1", "upgrade", "-y"].map(String::from).to_vec();
+        assert_eq!(label("apt", &args), "apt upgrade -y");
+        assert_eq!(label("x", &[]), "x");
     }
 
     #[test]
