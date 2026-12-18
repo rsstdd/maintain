@@ -337,7 +337,8 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
 
 fn print_list(ctx: &Context, selected: &[Manager]) {
     println!("Platform: {}\n", ctx.platform.describe());
-    println!("{:<16}{:<10}{:<6}PATH", "TASK", "GROUP", "RUNS");
+    let w = name_width(ctx.all.iter().map(|m| m.name.as_str()));
+    println!("{:<w$}{:<10}{:<6}PATH", "TASK", "GROUP", "RUNS");
     for m in &ctx.all {
         let runs = if selected.iter().any(|s| s.name == m.name) {
             "yes"
@@ -347,8 +348,17 @@ fn print_list(ctx: &Context, selected: &[Manager]) {
         let path = ctx
             .locate(m)
             .map_or_else(|| "not found".into(), |p| p.display().to_string());
-        println!("{:<16}{:<10}{runs:<6}{path}", m.name, m.group.name());
+        println!("{:<w$}{:<10}{runs:<6}{path}", m.name, m.group.name());
     }
+}
+
+/// Column width that fits the longest name plus a gap, and never narrower than 16.
+fn name_width<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    names
+        .map(|n| n.chars().count() + 2)
+        .max()
+        .unwrap_or(0)
+        .max(16)
 }
 
 fn print_record(r: &RunRecord, header: bool) {
@@ -365,6 +375,7 @@ fn print_record(r: &RunRecord, header: bool) {
     if r.tasks.is_empty() {
         println!("  nothing ran");
     }
+    let w = name_width(r.tasks.iter().map(|t| t.name.as_str()));
     for t in &r.tasks {
         let status = match &t.skipped {
             Some(why) => format!("skipped ({why})"),
@@ -376,7 +387,7 @@ fn print_record(r: &RunRecord, header: bool) {
         } else {
             fmt_duration(t.ms())
         };
-        println!("  {:<16}{status:<24}{time}", t.name);
+        println!("  {:<w$}{status:<24}{time}", t.name);
         for s in t.steps.iter().filter(|s| !s.ok) {
             if let Some(e) = &s.error {
                 println!("      {}: {}", s.command, e.lines().last().unwrap_or(e));
@@ -437,9 +448,10 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
             serde_json::to_string_pretty(&findings).map_err(|e| e.to_string())?
         );
     } else {
+        let w = name_width(findings.iter().map(|f| f.check.as_str()));
         for f in &findings {
             let mark = if f.is_warn() { "!" } else { "✓" };
-            println!("{mark} {:<16}{}", f.check, f.message);
+            println!("{mark} {:<w$}{}", f.check, f.message);
         }
     }
 
