@@ -205,7 +205,17 @@ mod tests {
             ["winget"]
         );
         let windows = select(&all, &args(&["windows"], &[], &[])).unwrap();
-        assert_eq!(names(&windows), ["winget", "wsl-update"]);
+        assert_eq!(
+            names(&windows),
+            [
+                "winget",
+                "wsl-update",
+                "store-apps",
+                "defender-signatures",
+                "defender-scan",
+                "windows-temp"
+            ]
+        );
         let cleanup = select(&all, &args(&["cleanup"], &[], &["docker-prune"])).unwrap();
         assert!(cleanup.iter().all(|m| m.group == Group::Cleanup));
         assert!(!names(&cleanup).contains(&"docker-prune"));
