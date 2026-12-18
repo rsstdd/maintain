@@ -532,6 +532,16 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
                     )
                 });
             }
+            if Path::new(sudoers::PATH).exists() {
+                let listing = sys::output(&sys::sudo_program(), &["-n", "-ll"]);
+                if let Some(installed) =
+                    listing.and_then(|(_, out)| sudoers::parse_installed(&out, sudoers::PATH))
+                {
+                    for problem in sudoers::audit(&installed, &commands, sys::trusted_root_path) {
+                        findings.push(Finding::warn("sudoers rule", problem));
+                    }
+                }
+            }
         }
     }
 

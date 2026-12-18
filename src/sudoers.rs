@@ -87,6 +87,66 @@ fn render_with(
     Ok(out)
 }
 
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    out
+}
+
+/// The commands that the rule in `file` allows, from `sudo -n -ll` output
+/// (sudo 1.9 names each rule's file). `None` if the listing has no entry for it.
+pub fn parse_installed(listing: &str, file: &str) -> Option<Vec<String>> {
+    let mut lines = listing.lines();
+    lines.find(|l| l.trim() == format!("Sudoers entry: {file}"))?;
+    let mut commands = Vec::new();
+    let mut in_commands = false;
+    for l in lines {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("Sudoers entry:") {
+            break;
+        }
+        if t == "Commands:" {
+            in_commands = true;
+        } else if in_commands {
+            commands.push(unescape(t));
+        }
+    }
+    Some(commands)
+}
+
+/// Problems with an installed rule: commands maintain doesn't run (any longer),
+/// and programs that aren't safe to run as root.
+pub fn audit(
+    installed: &[String],
+    expected: &[Vec<String>],
+    trusted: impl Fn(&std::path::Path) -> Result<std::path::PathBuf, String>,
+) -> Vec<String> {
+    let expected: Vec<String> = expected.iter().map(|a| a.join(" ")).collect();
+    let mut out = Vec::new();
+    let extra = installed.iter().filter(|c| !expected.contains(c)).count();
+    if extra > 0 {
+        out.push(format!(
+            "the sudoers rule allows {extra} command(s) maintain doesn't run; reinstall it with `maintain sudoers install`"
+        ));
+    }
+    for c in installed {
+        let program = c.split(' ').next().unwrap_or(c);
+        if let Err(why) = trusted(std::path::Path::new(program)) {
+            out.push(format!(
+                "the sudoers rule allows {program} as root, but {why}"
+            ));
+        }
+    }
+    out
+}
+
 fn sudo(args: &[&str]) -> Result<(), String> {
     if crate::sys::sudo_path().is_none() {
         return Err("no root-owned sudo found in /usr/bin or /bin".into());
@@ -236,6 +296,48 @@ mod tests {
             0o600
         );
         assert!(private_new_file(&p).is_err());
+    }
+
+    #[test]
+    fn installed_rule_audit() {
+        let listing = "User u may run the following commands on h:\n\nSudoers entry: /etc/sudoers\n    Commands:\n\tALL\n\n\
+            Sudoers entry: /etc/sudoers.d/maintain\n    RunAsUsers: root\n    Options: !authenticate\n    Commands:\n\
+            \t/usr/bin/apt-get -o DPkg\\:\\:Lock\\:\\:Timeout\\=600 update\n\
+            \t/usr/bin/journalctl --vacuum-time\\=4w\n\
+            \t/home/u/bin/evil --x\n\n\
+            Sudoers entry: /etc/sudoers.d/other\n    Commands:\n\t/usr/bin/true\n";
+        let installed = parse_installed(listing, PATH).unwrap();
+        assert_eq!(
+            installed,
+            [
+                "/usr/bin/apt-get -o DPkg::Lock::Timeout=600 update",
+                "/usr/bin/journalctl --vacuum-time=4w",
+                "/home/u/bin/evil --x"
+            ]
+        );
+        assert_eq!(parse_installed("Sudoers entry: /etc/sudoers\n", PATH), None);
+
+        let expected = [
+            v(&[
+                "/usr/bin/apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=600",
+                "update",
+            ]),
+            v(&["/usr/bin/journalctl", "--vacuum-time=4w"]),
+        ];
+        let home_untrusted = |p: &std::path::Path| {
+            if p.starts_with("/home") {
+                Err("it is owned by uid 1000, not root".to_string())
+            } else {
+                Ok(p.to_path_buf())
+            }
+        };
+        let problems = audit(&installed, &expected, home_untrusted);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("1 command(s) maintain doesn't run"));
+        assert!(problems[1].contains("/home/u/bin/evil as root"));
+        assert!(audit(&installed[..2], &expected, home_untrusted).is_empty());
     }
 
     #[test]
