@@ -1,6 +1,6 @@
 # maintain
 
-One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
+One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
 
 ## Install
 
@@ -31,7 +31,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 
 | Task | Runs on | sudo | Steps |
 | --- | --- | --- | --- |
-| `apt` | Debian, Ubuntu and derivatives | yes | update, upgrade, dist-upgrade, autoremove, autoclean |
+| `apt` | Debian, Ubuntu and derivatives | yes | update, `upgrade --with-new-pkgs` (never removes packages), autoremove, autoclean. Waits for the dpkg lock and keeps your edited config files |
 | `dnf` | Fedora, RHEL, CentOS | yes | upgrade --refresh, autoremove, clean packages |
 | `pacman` | Arch and derivatives | yes | -Syu, -Sc |
 | `zypper` | openSUSE, SUSE | yes | refresh, update |
@@ -65,7 +65,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | `pip-cache` | all | no | `pip3 cache purge` |
 | `npm-cache` | all | no | `npm cache verify` |
 | `cargo-cache` | all | no | `cargo cache --autoclean` (needs the cargo-cache crate) |
-| `docker-prune` | all | no | `docker system prune -f` if Docker is running (never removes volumes) |
+| `docker-prune` | all | no | `docker image prune -f` and `docker builder prune -f` if Docker is running (never removes containers or volumes) |
 | `fstrim` | WSL | yes | `fstrim -v /`, so the WSL disk image can give space back to Windows |
 
 **windows** (WSL only, **opt-in**)
@@ -103,6 +103,14 @@ Run after every run, or on their own with `maintain doctor` (`--json`, `--notify
 | Firmware updates | `fwupdmgr` on Linux (not WSL) |
 | Time Machine | macOS; warns if the last backup is over 7 days old |
 | WSL disk image | warns when `ext4.vhdx` is much larger than the data in it, and how to compact it |
+| Docker volumes | warns at 50+ unused anonymous volumes (a sign something removes containers without `-v`); maintain never deletes volumes itself |
+| Memory | warns when under 10% of RAM is available or swap is over half full (Linux, WSL, macOS) |
+| CPU load | warns when the 15-minute load average is over 1.5× the CPU count |
+| Processes | warns about processes averaging 80%+ CPU for over an hour (stuck dev servers, watchers, builds), processes holding over a quarter of RAM, and 5+ zombies |
+| Containers | lists running containers; warns when one holds over a quarter of RAM, or 10+ stopped containers or dangling images pile up |
+| Ollama | lists loaded models; warns when one is kept in memory forever |
+| VMs | lists running VirtualBox, libvirt, Multipass, Parallels and UTM VMs |
+| Windows side (WSL) | Windows free memory and how much WSL is using; running Hyper-V VMs (warns after a week); other running WSL distros |
 | Last run | warns if maintain hasn't run in 14 days |
 | Sudoers coverage | warns if scheduled runs can't do some sudo steps |
 
@@ -153,6 +161,7 @@ Optional, at `$XDG_CONFIG_HOME/maintain/config.toml` (default `~/.config/maintai
 notify = "failure"          # always | failure | never (default: failure when scheduled, never by hand)
 disk_warn_percent = 85
 stale_after_days = 14
+docker_volume_warn = 50
 history_keep = 50
 
 [schedule]

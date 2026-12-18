@@ -63,6 +63,7 @@ impl Context {
         health::Settings {
             disk_warn_percent: self.config.disk_warn_percent(),
             stale_after_days: self.config.stale_after_days(),
+            docker_volume_warn: self.config.docker_volume_warn(),
         }
     }
 
