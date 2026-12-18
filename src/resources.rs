@@ -601,13 +601,13 @@ const WINDOWS_PROBE: &str = "$os = Get-CimInstance Win32_OperatingSystem; \
 fn windows_side() -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some((_, s)) = sys::output(
-        "powershell.exe",
+        &sys::win(sys::POWERSHELL),
         &["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROBE],
     ) {
         out.extend(windows_findings(&parse_kv(&s)));
     }
     let current = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
-    if let Ok(o) = Command::new("wsl.exe")
+    if let Ok(o) = Command::new(sys::win(sys::WSL))
         .args(["-l", "--running", "-q"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

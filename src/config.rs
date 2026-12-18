@@ -7,6 +7,8 @@
 //! stale_after_days = 14
 //! docker_volume_warn = 50   # warn at this many unused anonymous Docker volumes
 //! history_keep = 50
+//! release_age_days = 3      # dev tools skip releases younger than this (0: off)
+//! npm_ignore_scripts = true # npm global updates run no install scripts
 //!
 //! [schedule]
 //! frequency = "weekly"        # daily | weekly | monthly
@@ -17,8 +19,8 @@
 //! [managers.winget]
 //! enabled = true              # opt in to the Windows side on WSL
 //!
-//! [managers.apt]
-//! steps = [["update"], ["full-upgrade", "-y"]]
+//! [managers.uv-cache]
+//! steps = [["cache", "clean"]]   # tasks that run as root can't be changed
 //!
 //! [[custom]]
 //! name = "tldr"
@@ -45,6 +47,8 @@ pub struct Config {
     pub stale_after_days: Option<u32>,
     pub docker_volume_warn: Option<usize>,
     pub history_keep: Option<usize>,
+    pub release_age_days: Option<u32>,
+    pub npm_ignore_scripts: Option<bool>,
     #[serde(default)]
     pub schedule: ScheduleConfig,
     #[serde(default)]
@@ -105,8 +109,48 @@ fn path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     Some(base.join("maintain").join("config.toml"))
 }
 
+/// Why the config at `path` can't be trusted: another user owns it or its
+/// folder, or someone else can write to either.
+#[cfg(unix)]
+fn permission_problem(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let me: u32 = crate::sys::uid()?.parse().ok()?;
+    let file = std::fs::metadata(path).ok()?;
+    if let Some(why) = perm_reason(file.uid(), file.mode(), me, false) {
+        return Some(format!("{} {why}", path.display()));
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty())?;
+    let d = std::fs::metadata(dir).ok()?;
+    perm_reason(d.uid(), d.mode(), me, true).map(|why| format!("{} {why}", dir.display()))
+}
+
+#[cfg(not(unix))]
+fn permission_problem(_: &Path) -> Option<String> {
+    None
+}
+
+/// Files must be yours; folders yours or root's. Neither may be writable by
+/// group or others, except a sticky folder like `/tmp`, where others can't
+/// replace your file.
+fn perm_reason(owner: u32, mode: u32, me: u32, dir: bool) -> Option<String> {
+    let sticky = dir && mode & 0o1000 != 0;
+    if owner != me && !(dir && owner == 0) {
+        Some(format!("is owned by uid {owner}, not you"))
+    } else if mode & 0o022 != 0 && !sticky {
+        Some(format!(
+            "can be written by other users (mode {:o}); run `chmod go-w` on it",
+            mode & 0o7777
+        ))
+    } else {
+        None
+    }
+}
+
 /// Loads `path`. A missing file is fine unless the user named it explicitly.
 pub fn load(path: &Path, explicit: bool) -> Result<Config, String> {
+    if let Some(why) = permission_problem(path) {
+        return Err(format!("refusing to use the config: {why}"));
+    }
     match std::fs::read_to_string(path) {
         Ok(s) => parse(&s).map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => Ok(Config::default()),
@@ -135,6 +179,11 @@ impl Config {
         self.history_keep.unwrap_or(50).max(1)
     }
 
+    /// Dev tools skip releases younger than this; 0 turns it off.
+    pub fn release_age_days(&self) -> u32 {
+        self.release_age_days.unwrap_or(3)
+    }
+
     /// Applies overrides and appends custom tasks.
     /// Overrides for a known task that doesn't exist on this platform are ignored.
     pub fn apply(&self, managers: &mut Vec<Manager>) -> Result<(), String> {
@@ -152,12 +201,33 @@ impl Config {
                 m.default_enabled = enabled;
             }
             if let Some(steps) = &ov.steps {
+                // apt-get, snap and the like take options that run arbitrary
+                // commands, so steps that run as root stay as built.
+                if m.sudo {
+                    return Err(format!(
+                        "config: can't change the steps of {name}, which runs as root"
+                    ));
+                }
                 m.steps = steps.clone();
                 m.dynamic = None;
             }
         }
 
+        if self.npm_ignore_scripts == Some(false) {
+            for m in managers.iter_mut().filter(|m| m.name == "npm-global") {
+                for step in &mut m.steps {
+                    step.retain(|a| a != "--ignore-scripts");
+                }
+            }
+        }
+
         for c in &self.custom {
+            if c.sudo {
+                return Err(format!(
+                    "config: custom task '{}' can't use sudo; only built-in tasks run as root",
+                    c.name
+                ));
+            }
             if ALL_NAMES.contains(&c.name.as_str())
                 || Group::parse(&c.name).is_some()
                 || managers.iter().any(|m| m.name == c.name)
@@ -173,6 +243,9 @@ impl Config {
                 sudo: c.sudo,
                 default_enabled: c.enabled,
                 windows_side: c.windows_side,
+                fixed: None,
+                delay: None,
+                check: None,
                 group: c.group,
                 dynamic: None,
                 steps: c.steps.clone(),
@@ -205,7 +278,9 @@ mod tests {
             [managers.winget]
             enabled = true
             [managers.apt]
-            steps = [["update"], ["full-upgrade", "-y"]]
+            enabled = false
+            [managers.uv-cache]
+            steps = [["cache", "clean"]]
             [managers.mas]            # macOS-only: ignored on Linux
             enabled = false
             [[custom]]
@@ -221,7 +296,11 @@ mod tests {
 
         assert!(!get(&ms, "brew").default_enabled);
         assert!(get(&ms, "winget").default_enabled);
-        assert_eq!(get(&ms, "apt").steps.len(), 2);
+        assert!(
+            !get(&ms, "apt").default_enabled,
+            "sudo tasks can still be turned off"
+        );
+        assert_eq!(get(&ms, "uv-cache").steps, [["cache", "clean"]]);
         let t = get(&ms, "tldr");
         assert!(t.default_enabled && !t.sudo && t.group == Group::Dev);
     }
@@ -243,10 +322,59 @@ mod tests {
 
     #[test]
     fn steps_override_disables_dynamic() {
-        let cfg = parse("[managers.snap-revisions]\nsteps = [[\"list\"]]").unwrap();
+        let cfg = parse("[managers.docker-prune]\nsteps = [[\"image\", \"prune\"]]").unwrap();
         let mut ms = ubuntu();
         cfg.apply(&mut ms).unwrap();
-        assert!(get(&ms, "snap-revisions").dynamic.is_none());
+        assert!(get(&ms, "docker-prune").dynamic.is_none());
+    }
+
+    #[test]
+    fn config_cannot_widen_root() {
+        for name in ["apt", "snap-revisions", "journal", "fstrim"] {
+            let cfg = parse(&format!("[managers.{name}]\nsteps = [[\"x\"]]")).unwrap();
+            let err = cfg.apply(&mut ubuntu()).unwrap_err();
+            assert!(err.contains("runs as root"), "{name}: {err}");
+        }
+        let cfg =
+            parse("[[custom]]\nname = \"x\"\nprogram = \"x\"\nsudo = true\nsteps = []").unwrap();
+        assert!(
+            cfg.apply(&mut ubuntu())
+                .unwrap_err()
+                .contains("can't use sudo")
+        );
+    }
+
+    #[test]
+    fn config_permissions() {
+        assert_eq!(perm_reason(1000, 0o100644, 1000, false), None);
+        assert_eq!(perm_reason(1000, 0o40755, 1000, true), None);
+        assert_eq!(perm_reason(0, 0o41777, 1000, true), None, "sticky /tmp");
+        assert!(
+            perm_reason(0, 0o100644, 1000, false)
+                .unwrap()
+                .contains("uid 0")
+        );
+        assert!(
+            perm_reason(1000, 0o100666, 1000, false)
+                .unwrap()
+                .contains("666")
+        );
+        assert!(perm_reason(1000, 0o40775, 1000, true).is_some());
+        assert!(perm_reason(1001, 0o40755, 1000, true).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_writable_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "notify = \"never\"").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(&p, true).is_ok());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(load(&p, true).unwrap_err().contains("refusing"));
     }
 
     #[test]
@@ -292,5 +420,18 @@ mod tests {
             PathBuf::from("/home/u/.config/maintain/config.toml")
         );
         assert_eq!(path_from(None, None), None);
+    }
+
+    #[test]
+    fn supply_chain_settings() {
+        assert_eq!(parse("").unwrap().release_age_days(), 3);
+        assert_eq!(parse("release_age_days = 0").unwrap().release_age_days(), 0);
+        let npm = |cfg: &str| {
+            let mut ms = ubuntu();
+            parse(cfg).unwrap().apply(&mut ms).unwrap();
+            get(&ms, "npm-global").steps[0].clone()
+        };
+        assert!(npm("").contains(&"--ignore-scripts".to_string()));
+        assert!(!npm("npm_ignore_scripts = false").contains(&"--ignore-scripts".to_string()));
     }
 }
