@@ -1,5 +1,6 @@
 //! Post-run health checks: reboot needed, disk space, failed services,
-//! firmware, Time Machine, WSL disk image size, and how long since the last run.
+//! firmware, Time Machine, WSL disk image size, resource use, Windows health
+//! (on WSL), and how long since the last run.
 
 use std::path::Path;
 
@@ -52,6 +53,11 @@ pub struct Settings {
 }
 
 pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<Finding> {
+    // The Windows probe takes a few seconds; run it alongside the rest.
+    let warn = s.disk_warn_percent;
+    let windows = p
+        .wsl
+        .then(|| std::thread::spawn(move || crate::windows::run(warn)));
     let mut out = Vec::new();
     out.extend(reboot(p));
     out.extend(disk(p, s.disk_warn_percent));
@@ -61,6 +67,7 @@ pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<F
     out.extend(wsl_disk_image(p));
     out.extend(docker_volumes(s.docker_volume_warn));
     out.extend(crate::resources::run(p));
+    out.extend(windows.and_then(|h| h.join().ok()).unwrap_or_default());
     out.push(last_run_age(last_run, s.stale_after_days, Timestamp::now()));
     out
 }

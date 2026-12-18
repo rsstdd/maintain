@@ -43,7 +43,46 @@ pub const ALL_NAMES: &[&str] = &[
     // windows
     "winget",
     "wsl-update",
+    "store-apps",
+    "defender-signatures",
+    "defender-scan",
+    "windows-temp",
 ];
+
+/// Quick scan only when the last one is a week old; scans take minutes.
+const DEFENDER_SCAN: &str = "$ErrorActionPreference = 'Stop'; \
+    $age = (Get-MpComputerStatus).QuickScanAge; \
+    if ($age -lt 7) { \"last quick scan $age day(s) ago; skipping\" } \
+    else { Start-MpScan -ScanType QuickScan; 'quick scan finished' }";
+
+/// Deletes files in the Windows user's temp folder untouched for a week, then
+/// folders that were already old and are now empty. Never follows junctions or
+/// symlinks out of the folder; files in use are left alone.
+const WINDOWS_TEMP: &str = r#"
+$ErrorActionPreference = 'Stop'
+$root = [IO.Path]::GetTempPath()
+if (-not $root -or -not (Test-Path -LiteralPath $root) -or $root -notlike "$env:USERPROFILE\*") {
+  throw "unexpected temp folder: $root"
+}
+$cut = (Get-Date).AddDays(-7); $n = @{ files = 0; bytes = 0 }
+function Clean($dir) {
+  foreach ($i in Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue) {
+    if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+    $old = $i.LastWriteTime -lt $cut
+    if ($i.PSIsContainer) {
+      Clean $i.FullName
+      if ($old -and -not (Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue
+      }
+    } elseif ($old) {
+      $len = $i.Length
+      try { Remove-Item -LiteralPath $i.FullName -Force; $n.files++; $n.bytes += $len } catch {}
+    }
+  }
+}
+Clean $root
+"removed $($n.files) file(s), $([math]::Round($n.bytes / 1MB)) MB"
+"#;
 
 /// apt `-o <option>`.
 const APT_OPT: &str = "-o";
@@ -126,6 +165,18 @@ impl Manager {
     fn dynamic(mut self, d: Dynamic) -> Self {
         self.dynamic = Some(d);
         self
+    }
+
+    /// A PowerShell script run through `powershell.exe`, as the Windows user.
+    fn powershell(group: Group, name: &str, script: &str) -> Self {
+        Self::new(
+            group,
+            name,
+            "powershell.exe",
+            false,
+            &[&["-NoProfile", "-NonInteractive", "-Command", script]],
+        )
+        .windows()
     }
 
     fn windows(mut self) -> Self {
@@ -379,6 +430,19 @@ fn windows(p: &Platform) -> Vec<Manager> {
         Manager::new(G, "wsl-update", "wsl.exe", false, &[&["--update"]])
             .windows()
             .opt_in(),
+        // Microsoft Store apps, which winget doesn't update.
+        Manager::new(
+            G,
+            "store-apps",
+            "store.exe",
+            false,
+            &[&["updates", "--apply", "true", "--format", "jsonl"]],
+        )
+        .windows()
+        .opt_in(),
+        Manager::powershell(G, "defender-signatures", "Update-MpSignature").opt_in(),
+        Manager::powershell(G, "defender-scan", DEFENDER_SCAN).opt_in(),
+        Manager::powershell(G, "windows-temp", WINDOWS_TEMP).opt_in(),
     ]
 }
 
@@ -421,7 +485,14 @@ mod tests {
         ] {
             assert!(get(&ms, name).default_enabled, "{name}");
         }
-        for name in ["winget", "wsl-update"] {
+        for name in [
+            "winget",
+            "wsl-update",
+            "store-apps",
+            "defender-signatures",
+            "defender-scan",
+            "windows-temp",
+        ] {
             let m = get(&ms, name);
             assert!(!m.default_enabled && m.windows_side && m.group == Group::Windows);
         }

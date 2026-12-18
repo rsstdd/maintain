@@ -1,6 +1,6 @@
 # maintain
 
-One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
+One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup, and on WSL, Windows Defender, Windows Update, crashes and drive health). Run it by hand, or schedule it and forget about it.
 
 ## Install
 
@@ -74,6 +74,12 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | --- | --- |
 | `winget` | `winget.exe upgrade --all` (Windows apps; may show UAC prompts) |
 | `wsl-update` | `wsl.exe --update` (WSL itself) |
+| `store-apps` | `store.exe updates --apply true` (Microsoft Store apps, which winget doesn't update) |
+| `defender-signatures` | `Update-MpSignature` (Microsoft Defender virus definitions) |
+| `defender-scan` | a Defender quick scan, only if the last one is a week old (takes a few minutes) |
+| `windows-temp` | deletes files in your Windows temp folder untouched for 7 days, and old folders left empty; skips files in use and never follows junctions or links out of the folder |
+
+All of these run as your Windows user without admin rights. `maintain --with windows` runs them all.
 
 ## Usage
 
@@ -111,6 +117,14 @@ Run after every run, or on their own with `maintain doctor` (`--json`, `--notify
 | Ollama | lists loaded models; warns when one is kept in memory forever |
 | VMs | lists running VirtualBox, libvirt, Multipass, Parallels and UTM VMs |
 | Windows side (WSL) | Windows free memory and how much WSL is using; running Hyper-V VMs (warns after a week); other running WSL distros |
+| Windows Defender (WSL) | warns when real-time or tamper protection is off, definitions are over 3 days old, there's been no quick scan in 7 days, or a threat was found in the last 30 days; if another antivirus has replaced Defender, says so instead |
+| Windows Update (WSL) | warns when Windows needs a restart to finish updates, nothing has installed in 40 days, or Windows has been up over 14 days (Shut down doesn't fully restart with Fast Startup on) |
+| Windows stability (WSL) | from the last 7 days of event logs: blue screens, repeated unexpected shutdowns, any app crashing 5+ times, and disk or file system errors |
+| Windows drives (WSL) | space on every fixed drive besides `C:`, and drives whose health isn't "Healthy" |
+| Windows processes (WSL) | like Processes above, for Windows apps; otherwise lists the largest |
+| Windows services (WSL) | automatic services that stopped with an error |
+| Windows clutter (WSL) | how much the Recycle Bin holds, and a leftover `Windows.old` |
+| Battery (WSL) | warns when the battery holds under 70% of its original capacity |
 | Last run | warns if maintain hasn't run in 14 days |
 | Sudoers coverage | warns if scheduled runs can't do some sudo steps |
 
@@ -151,7 +165,9 @@ maintain history -n 20   # one line per run
 
 ## WSL notes
 
-WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`) inside it.
+WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`, `powershell.exe`) inside it.
+
+Windows checks and tasks run through `powershell.exe` as your Windows user, without admin rights. The checks only read; together they add a few seconds to `maintain doctor`, run alongside the other checks.
 
 ## Config
 
