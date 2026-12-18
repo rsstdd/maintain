@@ -31,7 +31,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 
 | Task | Runs on | sudo | Steps |
 | --- | --- | --- | --- |
-| `apt` | Debian, Ubuntu and derivatives | yes | update, upgrade, dist-upgrade, autoremove, autoclean |
+| `apt` | Debian, Ubuntu and derivatives | yes | update, `upgrade --with-new-pkgs` (never removes packages), autoremove, autoclean. Waits for the dpkg lock and keeps your edited config files |
 | `dnf` | Fedora, RHEL, CentOS | yes | upgrade --refresh, autoremove, clean packages |
 | `pacman` | Arch and derivatives | yes | -Syu, -Sc |
 | `zypper` | openSUSE, SUSE | yes | refresh, update |
@@ -65,7 +65,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | `pip-cache` | all | no | `pip3 cache purge` |
 | `npm-cache` | all | no | `npm cache verify` |
 | `cargo-cache` | all | no | `cargo cache --autoclean` (needs the cargo-cache crate) |
-| `docker-prune` | all | no | `docker system prune -f` if Docker is running (never removes volumes) |
+| `docker-prune` | all | no | `docker image prune -f` and `docker builder prune -f` if Docker is running (never removes containers or volumes) |
 | `fstrim` | WSL | yes | `fstrim -v /`, so the WSL disk image can give space back to Windows |
 
 **windows** (WSL only, **opt-in**)

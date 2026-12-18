@@ -45,6 +45,10 @@ pub const ALL_NAMES: &[&str] = &[
     "wsl-update",
 ];
 
+/// apt `-o <option>`.
+const APT_OPT: &str = "-o";
+const APT_WAIT_FOR_LOCK: &str = "DPkg::Lock::Timeout=600";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Group {
@@ -195,12 +199,26 @@ fn updates(p: &Platform) -> Vec<Manager> {
                 "apt",
                 "apt-get",
                 true,
+                // Safe to run unattended:
+                // - wait for the dpkg lock (Ubuntu's unattended-upgrades may hold it)
+                // - keep locally edited config files instead of prompting
+                // - `upgrade --with-new-pkgs` installs new dependencies (e.g. kernels)
+                //   but, unlike dist-upgrade, never removes packages
                 &[
-                    &["update"],
-                    &["upgrade", "-y"],
-                    &["dist-upgrade", "-y"],
-                    &["autoremove", "-y"],
-                    &["autoclean"],
+                    &[APT_OPT, APT_WAIT_FOR_LOCK, "update"],
+                    &[
+                        APT_OPT,
+                        APT_WAIT_FOR_LOCK,
+                        APT_OPT,
+                        "Dpkg::Options::=--force-confdef",
+                        APT_OPT,
+                        "Dpkg::Options::=--force-confold",
+                        "upgrade",
+                        "--with-new-pkgs",
+                        "-y",
+                    ],
+                    &[APT_OPT, APT_WAIT_FOR_LOCK, "autoremove", "-y"],
+                    &[APT_OPT, APT_WAIT_FOR_LOCK, "autoclean"],
                 ],
             ));
         } else if d.is_any(&["fedora", "rhel", "centos"]) {
@@ -320,13 +338,14 @@ fn cleanup(p: &Platform) -> Vec<Manager> {
         Manager::new(G, "pip-cache", "pip3", false, &[&["cache", "purge"]]),
         Manager::new(G, "npm-cache", "npm", false, &[&["cache", "verify"]]),
         Manager::new(G, "cargo-cache", "cargo-cache", false, &[&["--autoclean"]]),
-        // Never `--volumes`: volumes hold data.
+        // Only unused images and build cache. Never containers (a stopped
+        // container can hold data) and never volumes.
         Manager::new(
             G,
             "docker-prune",
             "docker",
             false,
-            &[&["system", "prune", "-f"]],
+            &[&["image", "prune", "-f"], &["builder", "prune", "-f"]],
         )
         .dynamic(Dynamic::DockerRunning),
     ]);
