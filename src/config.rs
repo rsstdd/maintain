@@ -5,6 +5,7 @@
 //! notify = "failure"          # always | failure | never
 //! disk_warn_percent = 85
 //! stale_after_days = 14
+//! docker_volume_warn = 50   # warn at this many unused anonymous Docker volumes
 //! history_keep = 50
 //!
 //! [schedule]
@@ -42,6 +43,7 @@ pub struct Config {
     pub notify: Option<notify::Mode>,
     pub disk_warn_percent: Option<u8>,
     pub stale_after_days: Option<u32>,
+    pub docker_volume_warn: Option<usize>,
     pub history_keep: Option<usize>,
     #[serde(default)]
     pub schedule: ScheduleConfig,
@@ -123,6 +125,10 @@ impl Config {
 
     pub fn stale_after_days(&self) -> u32 {
         self.stale_after_days.unwrap_or(14)
+    }
+
+    pub fn docker_volume_warn(&self) -> usize {
+        self.docker_volume_warn.unwrap_or(50).max(1)
     }
 
     pub fn history_keep(&self) -> usize {
@@ -229,6 +235,7 @@ mod tests {
         assert_eq!(cfg.notify, Some(notify::Mode::Always));
         assert_eq!(cfg.disk_warn_percent(), 90);
         assert_eq!(cfg.stale_after_days(), 14);
+        assert_eq!(cfg.docker_volume_warn(), 50);
         assert_eq!(cfg.history_keep(), 1);
         assert_eq!(cfg.schedule.frequency, Some(Frequency::Daily));
         assert!(parse("notify = \"sometimes\"").is_err());
