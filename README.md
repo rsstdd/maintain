@@ -182,6 +182,9 @@ stale_after_days = 14
 docker_volume_warn = 50
 history_keep = 50
 
+release_age_days = 3        # dev tools skip releases younger than this (0: off)
+npm_ignore_scripts = true   # npm global updates run no install scripts
+
 [schedule]
 frequency = "weekly"        # daily | weekly | monthly
 
@@ -201,6 +204,17 @@ group = "dev"               # updates (default) | dev | cleanup | windows
 steps = [["--update"]]
 # enabled = true, windows_side = false are the defaults; custom tasks can't use sudo
 ```
+
+## Security
+
+maintain runs unattended and sometimes as root, so it's built so that nothing your user account can write decides what runs as root, and text from other programs is never run as code.
+
+- **sudo only for root-owned programs.** Tasks that need sudo, and `sudo` itself, are found only in `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` and `/snap/bin`, whatever your `PATH` says, and only if the program and every folder above it are owned by root and writable only by root. A copy found only somewhere else (say a fake `apt-get` in `~/.local/bin`) is skipped with the reason. `maintain doctor` warns when such a copy comes first on your `PATH`.
+- **A tight sudoers rule.** `maintain sudoers install` allows exactly the commands maintain runs and refuses programs that aren't root-owned. `maintain doctor` warns if the installed rule allows anything more.
+- **The config can't widen root.** It can turn tasks that run as root off, but not change their steps, and custom tasks can't use sudo. maintain refuses a config file or folder that another user owns or can write.
+- **Dev tools wait for releases to settle.** npm and uv tools skip releases under 3 days old, and npm runs no install scripts; see [Tasks](#tasks). Scheduled runs install only dev tools that can do this, and report the rest.
+- **Windows system programs at fixed paths.** `powershell.exe`, `wsl.exe` and `schtasks.exe` are used only from `C:\Windows\System32`, which needs admin to change. `winget` and `store.exe` live in your own `WindowsApps` folder by design.
+- **Untrusted text stays text.** Notifications get their text as data, never as part of a script, and control characters in findings (from process, container or app names) are replaced before they're printed.
 
 ## Logging
 
