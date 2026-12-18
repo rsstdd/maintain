@@ -60,6 +60,7 @@ pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<F
     out.extend(time_machine(p));
     out.extend(wsl_disk_image(p));
     out.extend(docker_volumes(s.docker_volume_warn));
+    out.extend(crate::resources::run(p));
     out.push(last_run_age(last_run, s.stale_after_days, Timestamp::now()));
     out
 }

@@ -1,6 +1,6 @@
 # maintain
 
-One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
+One command to keep a macOS, Linux or WSL machine in shape: it updates every package manager and dev tool it finds, cleans up caches and old files, and then checks for anything that needs your attention (a restart, a full disk, memory pressure, a runaway process, failed services, a stale backup). Run it by hand, or schedule it and forget about it.
 
 ## Install
 
@@ -104,6 +104,13 @@ Run after every run, or on their own with `maintain doctor` (`--json`, `--notify
 | Time Machine | macOS; warns if the last backup is over 7 days old |
 | WSL disk image | warns when `ext4.vhdx` is much larger than the data in it, and how to compact it |
 | Docker volumes | warns at 50+ unused anonymous volumes (a sign something removes containers without `-v`); maintain never deletes volumes itself |
+| Memory | warns when under 10% of RAM is available or swap is over half full (Linux, WSL, macOS) |
+| CPU load | warns when the 15-minute load average is over 1.5× the CPU count |
+| Processes | warns about processes averaging 80%+ CPU for over an hour (stuck dev servers, watchers, builds), processes holding over a quarter of RAM, and 5+ zombies |
+| Containers | lists running containers; warns when one holds over a quarter of RAM, or 10+ stopped containers or dangling images pile up |
+| Ollama | lists loaded models; warns when one is kept in memory forever |
+| VMs | lists running VirtualBox, libvirt, Multipass, Parallels and UTM VMs |
+| Windows side (WSL) | Windows free memory and how much WSL is using; running Hyper-V VMs (warns after a week); other running WSL distros |
 | Last run | warns if maintain hasn't run in 14 days |
 | Sudoers coverage | warns if scheduled runs can't do some sudo steps |
 

@@ -5,6 +5,7 @@ mod locate;
 mod managers;
 mod notify;
 mod platform;
+mod resources;
 mod run;
 mod runner;
 mod schedule;
