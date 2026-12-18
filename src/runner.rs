@@ -172,6 +172,10 @@ impl Report {
 /// Human-readable step label: the task name and its arguments, without
 /// `-o <option>` pairs (apt's tuning flags) to keep summaries short.
 pub fn label(name: &str, args: &[String]) -> String {
+    // A PowerShell task's script is too long to show; its name says what it does.
+    if args.first().is_some_and(|a| a == "-NoProfile") {
+        return name.to_string();
+    }
     let mut shown = vec![name];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -319,6 +323,15 @@ pub mod tests {
         let args: Vec<String> = ["-o", "A=1", "upgrade", "-y"].map(String::from).to_vec();
         assert_eq!(label("apt", &args), "apt upgrade -y");
         assert_eq!(label("x", &[]), "x");
+        let ps: Vec<String> = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Thing; ...",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(label("defender-scan", &ps), "defender-scan");
     }
 
     #[test]
