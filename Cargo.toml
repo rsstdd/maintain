@@ -1,11 +1,17 @@
 [package]
 name = "maintain"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Run Homebrew and apt-get upkeep commands with progress bars"
+description = "Keep macOS, Linux and WSL machines up to date across every package manager they have"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
 indicatif = "0.18"
 log = "0.4"
-env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
