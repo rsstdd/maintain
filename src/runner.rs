@@ -1,11 +1,13 @@
-//! Runs a manager's steps and reports the results.
+//! Runs a task's steps and records the results.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use indicatif::ProgressBar;
+use serde::{Deserialize, Serialize};
 
-use crate::managers::Manager;
+use crate::managers::{Group, Manager};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepResult {
@@ -20,7 +22,7 @@ pub trait Runner {
 }
 
 /// The full command line for one step. Sudo steps use `sudo -n`: the password is
-/// asked for once up front, so a step never stops to prompt mid-run.
+/// asked for once up front (or a sudoers rule allows it), so a step never stops to prompt.
 pub fn build_argv(m: &Manager, program: &Path, args: &[String], root: bool) -> Vec<String> {
     let mut argv = Vec::with_capacity(args.len() + 3);
     if m.sudo && !root {
@@ -87,9 +89,13 @@ impl Runner for SystemRunner {
             Ok(out) if out.status.success() => StepResult::Ok,
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let tail: Vec<&str> = stderr.trim().lines().rev().take(5).collect();
-                let tail: Vec<&str> = tail.into_iter().rev().collect();
-                StepResult::Failed(format!("exited with {}: {}", out.status, tail.join("\n")))
+                let lines: Vec<&str> = stderr.trim().lines().collect();
+                let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+                StepResult::Failed(if tail.is_empty() {
+                    format!("exited with {}", out.status)
+                } else {
+                    format!("exited with {}: {tail}", out.status)
+                })
             }
             Err(e) => StepResult::Failed(format!("failed to start: {e}")),
         }
@@ -97,43 +103,76 @@ impl Runner for SystemRunner {
 }
 
 /// Prints each command instead of running it.
-pub struct DryRun;
+pub struct DryRun {
+    pub to_stderr: bool,
+}
 
 impl Runner for DryRun {
     fn run(&mut self, argv: &[String]) -> StepResult {
-        println!("  {}", display(argv));
+        if self.to_stderr {
+            eprintln!("  {}", display(argv));
+        } else {
+            println!("  {}", display(argv));
+        }
         StepResult::Ok
     }
 }
 
 pub enum Event<'a> {
     Start(&'a str),
-    Done(&'a str, &'a StepResult),
+    Done(&'a str, &'a StepResult, u64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub command: String,
+    pub ok: bool,
+    pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub name: String,
-    pub ok: usize,
-    pub failed: usize,
-    /// Set when the manager was selected and found but could not run at all.
+    pub group: Group,
+    pub steps: Vec<StepRecord>,
+    /// Set when the task was selected and found but could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
 }
 
 impl Report {
-    pub fn skipped(name: &str, reason: &str) -> Self {
+    pub fn skipped(name: &str, group: Group, reason: &str) -> Self {
         Self {
             name: name.into(),
-            ok: 0,
-            failed: 0,
+            group,
+            steps: Vec::new(),
             skipped: Some(reason.into()),
         }
     }
+
+    pub fn ok(&self) -> usize {
+        self.steps.iter().filter(|s| s.ok).count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.steps.len() - self.ok()
+    }
+
+    pub fn ms(&self) -> u64 {
+        self.steps.iter().map(|s| s.ms).sum()
+    }
+
+    pub fn is_problem(&self) -> bool {
+        self.skipped.is_some() || self.failed() > 0
+    }
 }
 
-/// Runs every step of `m`, continuing past failures.
+/// Runs `steps` for `m`, continuing past failures.
 pub fn run_manager(
     m: &Manager,
+    steps: &[Vec<String>],
     program: &Path,
     root: bool,
     runner: &mut dyn Runner,
@@ -141,40 +180,42 @@ pub fn run_manager(
 ) -> Report {
     let mut report = Report {
         name: m.name.clone(),
-        ok: 0,
-        failed: 0,
+        group: m.group,
+        steps: Vec::with_capacity(steps.len()),
         skipped: None,
     };
-    for args in &m.steps {
-        let label = format!("{} {}", m.name, args.join(" "));
+    for args in steps {
+        let label = if args.is_empty() {
+            m.name.clone()
+        } else {
+            format!("{} {}", m.name, args.join(" "))
+        };
         on_event(Event::Start(&label));
+        let start = Instant::now();
         let result = runner.run(&build_argv(m, program, args, root));
-        match result {
-            StepResult::Ok => report.ok += 1,
-            StepResult::Failed(_) => report.failed += 1,
-        }
-        on_event(Event::Done(&label, &result));
+        let ms = start.elapsed().as_millis() as u64;
+        on_event(Event::Done(&label, &result, ms));
+        report.steps.push(StepRecord {
+            command: label,
+            ok: result == StepResult::Ok,
+            ms,
+            error: match result {
+                StepResult::Ok => None,
+                StepResult::Failed(why) => Some(why),
+            },
+        });
     }
     report
 }
 
-/// 0 if everything ran cleanly, 1 if any step failed or a manager was skipped.
-pub fn exit_code(reports: &[Report]) -> u8 {
-    if reports.iter().any(|r| r.failed > 0 || r.skipped.is_some()) {
-        1
-    } else {
-        0
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Recorder {
-        calls: Vec<Vec<String>>,
-        fail_on: Option<usize>,
+    pub struct Recorder {
+        pub calls: Vec<Vec<String>>,
+        pub fail_on: Option<usize>,
     }
 
     impl Runner for Recorder {
@@ -189,62 +230,66 @@ mod tests {
     }
 
     fn apt() -> Manager {
-        Manager {
-            name: "apt".into(),
-            program: "apt-get".into(),
-            sudo: true,
-            default_enabled: true,
-            windows_side: false,
-            steps: vec![
-                vec!["update".into()],
-                vec!["upgrade".into(), "-y".into()],
-                vec!["autoclean".into()],
-            ],
-        }
+        crate::managers::builtin(&crate::platform::Platform::test_linux("ID=ubuntu", false))
+            .into_iter()
+            .find(|m| m.name == "apt")
+            .unwrap()
     }
 
     #[test]
     fn sudo_prefix_and_order() {
+        let m = apt();
         let mut r = Recorder::default();
-        let report = run_manager(&apt(), Path::new("/usr/bin/apt-get"), false, &mut r, |_| {});
+        let report = run_manager(
+            &m,
+            &m.steps,
+            Path::new("/usr/bin/apt-get"),
+            false,
+            &mut r,
+            |_| {},
+        );
         assert_eq!(r.calls[0], ["sudo", "-n", "/usr/bin/apt-get", "update"]);
         assert_eq!(
             r.calls[1],
             ["sudo", "-n", "/usr/bin/apt-get", "upgrade", "-y"]
         );
-        assert_eq!(r.calls.len(), 3);
-        assert_eq!((report.ok, report.failed), (3, 0));
+        assert_eq!(r.calls.len(), 5);
+        assert_eq!((report.ok(), report.failed()), (5, 0));
+        assert_eq!(report.group, Group::Updates);
     }
 
     #[test]
     fn root_skips_sudo() {
+        let m = apt();
         let mut r = Recorder::default();
-        run_manager(&apt(), Path::new("/usr/bin/apt-get"), true, &mut r, |_| {});
+        run_manager(
+            &m,
+            &m.steps,
+            Path::new("/usr/bin/apt-get"),
+            true,
+            &mut r,
+            |_| {},
+        );
         assert_eq!(r.calls[0], ["/usr/bin/apt-get", "update"]);
     }
 
     #[test]
-    fn failure_continues_and_sets_exit_code() {
+    fn failure_continues_and_is_recorded() {
+        let m = apt();
         let mut r = Recorder {
             fail_on: Some(0),
             ..Default::default()
         };
         let mut done = 0;
-        let report = run_manager(&apt(), Path::new("apt-get"), true, &mut r, |e| {
+        let report = run_manager(&m, &m.steps, Path::new("apt-get"), true, &mut r, |e| {
             if let Event::Done(..) = e {
                 done += 1;
             }
         });
-        assert_eq!((report.ok, report.failed, done), (2, 1, 3));
-        assert_eq!(exit_code(std::slice::from_ref(&report)), 1);
-        assert_eq!(
-            exit_code(&[Report {
-                failed: 0,
-                ..report
-            }]),
-            0
-        );
-        assert_eq!(exit_code(&[Report::skipped("apt", "sudo")]), 1);
+        assert_eq!((report.ok(), report.failed(), done), (4, 1, 5));
+        assert_eq!(report.steps[0].error.as_deref(), Some("boom"));
+        assert!(report.is_problem());
+        assert!(Report::skipped("x", Group::Dev, "why").is_problem());
     }
 
     #[test]

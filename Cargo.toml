@@ -1,6 +1,6 @@
 [package]
 name = "maintain"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Keep macOS, Linux and WSL machines up to date across every package manager they have"
@@ -9,8 +9,10 @@ description = "Keep macOS, Linux and WSL machines up to date across every packag
 clap = { version = "4", features = ["derive"] }
 env_logger = "0.11"
 indicatif = "0.18"
+jiff = { version = "1", features = ["serde"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "1"
 
 [dev-dependencies]
