@@ -7,6 +7,8 @@
 //! stale_after_days = 14
 //! docker_volume_warn = 50   # warn at this many unused anonymous Docker volumes
 //! history_keep = 50
+//! release_age_days = 3      # dev tools skip releases younger than this (0: off)
+//! npm_ignore_scripts = true # npm global updates run no install scripts
 //!
 //! [schedule]
 //! frequency = "weekly"        # daily | weekly | monthly
@@ -45,6 +47,8 @@ pub struct Config {
     pub stale_after_days: Option<u32>,
     pub docker_volume_warn: Option<usize>,
     pub history_keep: Option<usize>,
+    pub release_age_days: Option<u32>,
+    pub npm_ignore_scripts: Option<bool>,
     #[serde(default)]
     pub schedule: ScheduleConfig,
     #[serde(default)]
@@ -175,6 +179,11 @@ impl Config {
         self.history_keep.unwrap_or(50).max(1)
     }
 
+    /// Dev tools skip releases younger than this; 0 turns it off.
+    pub fn release_age_days(&self) -> u32 {
+        self.release_age_days.unwrap_or(3)
+    }
+
     /// Applies overrides and appends custom tasks.
     /// Overrides for a known task that doesn't exist on this platform are ignored.
     pub fn apply(&self, managers: &mut Vec<Manager>) -> Result<(), String> {
@@ -204,6 +213,14 @@ impl Config {
             }
         }
 
+        if self.npm_ignore_scripts == Some(false) {
+            for m in managers.iter_mut().filter(|m| m.name == "npm-global") {
+                for step in &mut m.steps {
+                    step.retain(|a| a != "--ignore-scripts");
+                }
+            }
+        }
+
         for c in &self.custom {
             if c.sudo {
                 return Err(format!(
@@ -227,6 +244,8 @@ impl Config {
                 default_enabled: c.enabled,
                 windows_side: c.windows_side,
                 fixed: None,
+                delay: None,
+                check: None,
                 group: c.group,
                 dynamic: None,
                 steps: c.steps.clone(),
@@ -401,5 +420,18 @@ mod tests {
             PathBuf::from("/home/u/.config/maintain/config.toml")
         );
         assert_eq!(path_from(None, None), None);
+    }
+
+    #[test]
+    fn supply_chain_settings() {
+        assert_eq!(parse("").unwrap().release_age_days(), 3);
+        assert_eq!(parse("release_age_days = 0").unwrap().release_age_days(), 0);
+        let npm = |cfg: &str| {
+            let mut ms = ubuntu();
+            parse(cfg).unwrap().apply(&mut ms).unwrap();
+            get(&ms, "npm-global").steps[0].clone()
+        };
+        assert!(npm("").contains(&"--ignore-scripts".to_string()));
+        assert!(!npm("npm_ignore_scripts = false").contains(&"--ignore-scripts".to_string()));
     }
 }

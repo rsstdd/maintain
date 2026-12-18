@@ -48,12 +48,14 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | `rustup` | update |
 | `cargo-update` | `cargo install-update -a` (needs the cargo-update crate) |
 | `pipx` | upgrade-all |
-| `uv-tools` | `uv tool upgrade --all` |
-| `npm-global` | `npm update -g` |
-| `gh-extensions` | `gh extension upgrade --all` |
+| `uv-tools` | `uv tool upgrade --all`, skipping releases under 3 days old |
+| `npm-global` | `npm update -g --ignore-scripts`, skipping releases under 3 days old (npm 11.10+) |
+| `gh-extensions` | `gh extension upgrade --all` (**opt-in**: extensions come straight from git repos) |
 | `mise` | upgrade |
-| `asdf` | plugin update --all |
+| `asdf` | plugin update --all (**opt-in**: plugins come straight from git repos) |
 | `nix` | `nix profile upgrade --all` (**opt-in**: Nix setups vary) |
+
+Most attacks through npm or PyPI packages spread within hours of a bad release, before it's pulled. So dev tools that can skip brand-new releases do (`release_age_days`, default 3), and scheduled runs only install dev tools that can: npm, uv tools, and rustup (whose releases are signed). The rest (pipx, cargo-update, mise, and any opt-in ones) are left for runs you start yourself, and the scheduled run reports how many updates are waiting.
 
 **cleanup**
 

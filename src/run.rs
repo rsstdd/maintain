@@ -171,6 +171,33 @@ struct Planned {
     path: PathBuf,
     steps: Vec<Vec<String>>,
     skip: Option<String>,
+    /// Left for a run the user starts; reported, not a failure.
+    deferred: bool,
+}
+
+/// Adds the tool's release-delay flags to every step. True if a delay applies.
+fn apply_delay(m: &Manager, program: &Path, steps: &mut [Vec<String>], days: u32) -> bool {
+    let (Some(delay), true) = (m.delay, days > 0) else {
+        return false;
+    };
+    let npm_version = || sys::output(&program.to_string_lossy(), &["--version"]).map(|(_, v)| v);
+    match managers::delay_args(delay, days, Timestamp::now(), npm_version) {
+        Some(extra) => {
+            for s in steps.iter_mut() {
+                s.extend(extra.iter().cloned());
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Scheduled runs install dev tools only when they can hold back releases
+/// newer than `release_age_days`: that's how worms in npm or PyPI packages
+/// spread, within hours of a bad release. rustup's releases are signed.
+fn unattended_deferral(m: &Manager, delayed: bool, unattended: bool) -> Option<&'static str> {
+    (unattended && m.group == managers::Group::Dev && m.name != "rustup" && !delayed)
+        .then_some("left for a run you start: it can't skip brand-new releases")
 }
 
 pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
@@ -223,13 +250,33 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
                     path: PathBuf::new(),
                     steps: Vec::new(),
                     skip: Some(why),
+                    deferred: false,
                 });
                 continue;
             }
         };
-        let steps = m.expand(&path);
+        let mut steps = m.expand(&path);
         if steps.is_empty() {
             info!("{}: nothing to do", m.name);
+            continue;
+        }
+        let delayed = apply_delay(&m, &path, &mut steps, ctx.config.release_age_days());
+        if let Some(why) = unattended_deferral(&m, delayed, a.unattended) {
+            let waiting = m.check.and_then(|c| c.run(&path));
+            let why = match waiting {
+                Some(0) => format!("{why}; no updates waiting"),
+                Some(n) => {
+                    format!("{why}; {n} update(s) waiting, run maintain yourself to install them")
+                }
+                None => format!("{why}; run maintain yourself to update it"),
+            };
+            plan.push(Planned {
+                m,
+                path,
+                steps: Vec::new(),
+                skip: Some(why),
+                deferred: true,
+            });
             continue;
         }
         plan.push(Planned {
@@ -237,6 +284,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
             path,
             steps,
             skip: None,
+            deferred: false,
         });
     }
 
@@ -288,8 +336,13 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     let mut reports = Vec::new();
     for p in &plan {
         if let Some(why) = &p.skip {
-            warn!("{}: skipped ({why})", p.m.name);
-            reports.push(Report::skipped(&p.m.name, p.m.group, why));
+            if p.deferred {
+                info!("{}: {why}", p.m.name);
+                reports.push(Report::deferred(&p.m.name, p.m.group, why));
+            } else {
+                warn!("{}: skipped ({why})", p.m.name);
+                reports.push(Report::skipped(&p.m.name, p.m.group, why));
+            }
             continue;
         }
         if a.dry_run {
@@ -460,6 +513,7 @@ fn print_record(r: &RunRecord, header: bool) {
     let w = name_width(r.tasks.iter().map(|t| t.name.as_str()));
     for t in &r.tasks {
         let status = match &t.skipped {
+            Some(why) if t.deferred => format!("not run: {why}"),
             Some(why) => format!("skipped ({why})"),
             None if t.failed() == 0 => format!("{} ok", t.ok()),
             None => format!("{} ok, {} failed", t.ok(), t.failed()),
@@ -663,4 +717,48 @@ pub fn sudoers_render(ctx: &Context) -> Result<String, String> {
     let user = sys::user_name().ok_or("can't determine the user name")?;
     let (commands, dynamic) = ctx.sudo_commands();
     sudoers::render(&user, &commands, &dynamic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_dev_tool_policy() {
+        let ms = managers::builtin(&crate::platform::Platform::test_linux("ID=ubuntu", false));
+        let get = |n: &str| ms.iter().find(|m| m.name == n).unwrap();
+        // A tool whose delay applied runs; rustup always runs; others wait.
+        assert_eq!(unattended_deferral(get("npm-global"), true, true), None);
+        assert!(
+            unattended_deferral(get("npm-global"), false, true).is_some(),
+            "npm too old for a delay"
+        );
+        assert_eq!(unattended_deferral(get("rustup"), false, true), None);
+        for n in ["pipx", "cargo-update", "mise"] {
+            assert!(unattended_deferral(get(n), false, true).is_some(), "{n}");
+            assert_eq!(
+                unattended_deferral(get(n), false, false),
+                None,
+                "{n} interactive"
+            );
+        }
+        assert_eq!(unattended_deferral(get("apt"), false, true), None);
+
+        let uv = get("uv-tools");
+        let mut steps = uv.steps.clone();
+        assert!(apply_delay(uv, Path::new("/usr/bin/uv"), &mut steps, 3));
+        assert!(steps[0].contains(&"--exclude-newer".to_string()));
+        let mut steps = uv.steps.clone();
+        assert!(!apply_delay(uv, Path::new("/usr/bin/uv"), &mut steps, 0));
+        assert_eq!(steps, uv.steps);
+    }
+
+    #[test]
+    fn tilde_paths() {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let p = PathBuf::from(home).join(".local/bin/apt-get");
+            assert_eq!(tilde(&p), "~/.local/bin/apt-get");
+        }
+        assert_eq!(tilde(Path::new("/usr/bin/x")), "/usr/bin/x");
+    }
 }

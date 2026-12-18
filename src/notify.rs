@@ -183,12 +183,14 @@ mod tests {
                     group: Group::Updates,
                     steps: vec![step(true)],
                     skipped: None,
+                    deferred: false,
                 },
                 Report {
                     name: "snap".into(),
                     group: Group::Updates,
                     steps: vec![step(!failed)],
                     skipped: None,
+                    deferred: false,
                 },
             ],
             findings: (0..warnings)
