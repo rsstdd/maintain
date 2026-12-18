@@ -150,7 +150,7 @@ Scheduled runs send a desktop notification when something fails or needs attenti
 
 ### sudo for scheduled runs
 
-A scheduled run can't type a password. `maintain sudoers install` writes `/etc/sudoers.d/maintain`, which allows exactly the commands maintain runs, with the same paths and arguments, and nothing else. The file is checked with `visudo -c` before it's installed. See it first with `maintain sudoers print`, and remove it with `maintain sudoers remove`. Re-run `install` after changing steps in your config.
+A scheduled run can't type a password. `maintain sudoers install` writes `/etc/sudoers.d/maintain`, which allows exactly the commands maintain runs, with the same paths and arguments, and nothing else. The file is checked with `visudo -c` before it's installed. See it first with `maintain sudoers print`, and remove it with `maintain sudoers remove`. Re-run `install` after maintain or your installed tools change.
 
 Steps whose arguments are only known at run time (removing specific old snap revisions) aren't covered, so they only happen when you run maintain yourself.
 
@@ -189,15 +189,15 @@ enabled = false
 [managers.winget]
 enabled = true              # always include Windows apps on WSL
 
-[managers.apt]
-steps = [["update"], ["full-upgrade", "-y"]]
+[managers.uv-cache]
+steps = [["cache", "clean"]]  # tasks that run as root (apt, snap, journal...) can be turned off, not changed
 
 [[custom]]
 name = "tldr"
 program = "tldr"
 group = "dev"               # updates (default) | dev | cleanup | windows
 steps = [["--update"]]
-# sudo = false, enabled = true, windows_side = false are the defaults
+# enabled = true, windows_side = false are the defaults; custom tasks can't use sudo
 ```
 
 ## Logging
