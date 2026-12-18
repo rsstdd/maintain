@@ -99,7 +99,7 @@ if ($design -and $full) { "battery=$full|$design" }
 
 pub fn run(disk_warn_percent: u8) -> Vec<Finding> {
     sys::output(
-        "powershell.exe",
+        &sys::win(sys::POWERSHELL),
         &["-NoProfile", "-NonInteractive", "-Command", PROBE],
     )
     .map(|(_, out)| findings(&Probe::new(&parse_kv(&out)), disk_warn_percent))

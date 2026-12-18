@@ -317,7 +317,7 @@ fn wsl_disk_image(p: &Platform) -> Option<Finding> {
         distro.replace('\'', "''")
     );
     let (code, out) = sys::output(
-        "powershell.exe",
+        &sys::win(sys::POWERSHELL),
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
     let vhdx: u64 = out.trim().parse().ok().filter(|_| code == 0)?;
