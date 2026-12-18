@@ -28,16 +28,16 @@ impl Finding {
     pub fn ok(check: &str, message: impl Into<String>) -> Self {
         Self {
             level: Level::Ok,
-            check: check.into(),
-            message: message.into(),
+            check: sys::sanitize(check),
+            message: sys::sanitize(&message.into()),
         }
     }
 
     pub fn warn(check: &str, message: impl Into<String>) -> Self {
         Self {
             level: Level::Warn,
-            check: check.into(),
-            message: message.into(),
+            check: sys::sanitize(check),
+            message: sys::sanitize(&message.into()),
         }
     }
 
@@ -317,7 +317,7 @@ fn wsl_disk_image(p: &Platform) -> Option<Finding> {
         distro.replace('\'', "''")
     );
     let (code, out) = sys::output(
-        "powershell.exe",
+        &sys::win(sys::POWERSHELL),
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
     let vhdx: u64 = out.trim().parse().ok().filter(|_| code == 0)?;
@@ -406,6 +406,12 @@ pub fn last_run_age(last: Option<Timestamp>, stale_days: u32, now: Timestamp) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn findings_are_sanitized() {
+        let f = Finding::warn("containers", "running: \x1b]0;owned\x07evil");
+        assert_eq!(f.message, "running: ?]0;owned?evil");
+    }
 
     #[test]
     fn df_parsing() {

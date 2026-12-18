@@ -3,6 +3,7 @@ name = "maintain"
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
+publish = false
 description = "Keep macOS, Linux and WSL machines up to date across every package manager they have"
 
 [dependencies]
