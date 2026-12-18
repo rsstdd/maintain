@@ -123,6 +123,112 @@ pub enum Dynamic {
     DockerRunning,
 }
 
+/// How a tool can be told to skip releases newer than some age, so a
+/// compromised release is usually pulled before it's ever installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delay {
+    /// `--min-release-age=<days>` (npm 11.10 and later).
+    Npm,
+    /// `--exclude-newer <timestamp>`.
+    Uv,
+}
+
+/// A read-only command that counts the updates a tool would install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    NpmOutdated,
+    UvOutdated,
+    CargoUpdateList,
+    MiseOutdated,
+    GhDryRun,
+}
+
+/// First npm with `min-release-age`.
+const NPM_DELAY_SINCE: (u32, u32) = (11, 10);
+
+pub fn npm_supports_delay(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let mut next = || parts.next().and_then(|p| p.parse::<u32>().ok());
+    matches!((next(), next()), (Some(maj), Some(min)) if (maj, min) >= NPM_DELAY_SINCE)
+}
+
+/// Arguments that hold back releases newer than `days` (from `now`), or `None`
+/// if this tool or installed version can't.
+pub fn delay_args(
+    delay: Delay,
+    days: u32,
+    now: jiff::Timestamp,
+    npm_version: impl FnOnce() -> Option<String>,
+) -> Option<Vec<String>> {
+    match delay {
+        Delay::Npm => npm_version()
+            .filter(|v| npm_supports_delay(v))
+            .map(|_| vec![format!("--min-release-age={days}")]),
+        Delay::Uv => {
+            let cutoff = now
+                .checked_sub(jiff::SignedDuration::from_hours(i64::from(days) * 24))
+                .ok()?;
+            Some(vec![
+                "--exclude-newer".into(),
+                cutoff.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            ])
+        }
+    }
+}
+
+impl Check {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Check::NpmOutdated => &["outdated", "-g", "--json"],
+            Check::UvOutdated => &["tool", "list", "--outdated"],
+            Check::CargoUpdateList => &["install-update", "-l"],
+            Check::MiseOutdated => &["outdated", "--json"],
+            Check::GhDryRun => &["extension", "upgrade", "--all", "--dry-run"],
+        }
+    }
+
+    /// Updates waiting, from the command's output.
+    pub fn count(self, out: &str) -> Option<usize> {
+        match self {
+            Check::NpmOutdated | Check::MiseOutdated => {
+                if out.trim().is_empty() {
+                    return Some(0);
+                }
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(out)
+                    .ok()
+                    .map(|m| m.len())
+            }
+            Check::UvOutdated => Some(out.lines().filter(|l| l.contains("[latest:")).count()),
+            Check::CargoUpdateList => Some(
+                out.lines()
+                    .filter(|l| l.split_whitespace().last() == Some("Yes"))
+                    .count(),
+            ),
+            Check::GhDryRun => Some(
+                out.lines()
+                    .filter(|l| l.contains("would have upgraded"))
+                    .count(),
+            ),
+        }
+    }
+
+    /// Runs the check; `None` if it couldn't tell.
+    pub fn run(self, program: &Path) -> Option<usize> {
+        // Some of these exit 1 when updates are waiting, so read stdout either way.
+        let out = Command::new(program)
+            .args(self.args())
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        // gh reports its dry run on stderr; JSON checks must stay stdout only.
+        if self == Check::GhDryRun {
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+        }
+        self.count(&text)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manager {
     pub name: String,
@@ -136,6 +242,10 @@ pub struct Manager {
     pub windows_side: bool,
     /// A program under `C:\\Windows\\System32`, used from there instead of PATH.
     pub fixed: Option<&'static str>,
+    /// Lets the tool skip too-new releases.
+    pub delay: Option<Delay>,
+    /// Counts waiting updates without installing them.
+    pub check: Option<Check>,
     pub group: Group,
     pub dynamic: Option<Dynamic>,
     /// One argument list per step.
@@ -151,6 +261,8 @@ impl Manager {
             default_enabled: true,
             windows_side: false,
             fixed: None,
+            delay: None,
+            check: None,
             group,
             dynamic: None,
             steps: steps
@@ -158,6 +270,16 @@ impl Manager {
                 .map(|s| s.iter().map(|a| a.to_string()).collect())
                 .collect(),
         }
+    }
+
+    fn delay(mut self, d: Delay) -> Self {
+        self.delay = Some(d);
+        self
+    }
+
+    fn check(mut self, c: Check) -> Self {
+        self.check = Some(c);
+        self
     }
 
     fn opt_in(mut self) -> Self {
@@ -356,19 +478,35 @@ fn dev(_: &Platform) -> Vec<Manager> {
             "cargo-install-update",
             false,
             &[&["install-update", "-a"]],
-        ),
+        )
+        .check(Check::CargoUpdateList),
         Manager::new(G, "pipx", "pipx", false, &[&["upgrade-all"]]),
-        Manager::new(G, "uv-tools", "uv", false, &[&["tool", "upgrade", "--all"]]),
-        Manager::new(G, "npm-global", "npm", false, &[&["update", "-g"]]),
+        Manager::new(G, "uv-tools", "uv", false, &[&["tool", "upgrade", "--all"]])
+            .delay(Delay::Uv)
+            .check(Check::UvOutdated),
+        // Install scripts are how npm worms spread; `npm_ignore_scripts = false`
+        // in the config turns them back on.
+        Manager::new(
+            G,
+            "npm-global",
+            "npm",
+            false,
+            &[&["update", "-g", "--ignore-scripts"]],
+        )
+        .delay(Delay::Npm)
+        .check(Check::NpmOutdated),
+        // Extensions and plugins come straight from git repos, unreviewed.
         Manager::new(
             G,
             "gh-extensions",
             "gh",
             false,
             &[&["extension", "upgrade", "--all"]],
-        ),
-        Manager::new(G, "mise", "mise", false, &[&["upgrade"]]),
-        Manager::new(G, "asdf", "asdf", false, &[&["plugin", "update", "--all"]]),
+        )
+        .check(Check::GhDryRun)
+        .opt_in(),
+        Manager::new(G, "mise", "mise", false, &[&["upgrade"]]).check(Check::MiseOutdated),
+        Manager::new(G, "asdf", "asdf", false, &[&["plugin", "update", "--all"]]).opt_in(),
         // Nix setups vary too much (flakes, home-manager, nix-darwin) to run by default.
         Manager::new(G, "nix", "nix", false, &[&["profile", "upgrade", "--all"]]).opt_in(),
     ]
@@ -585,5 +723,74 @@ snapd   2.63            21759  latest/stable    canonical✓  snapd
             assert_eq!(Group::parse(g.name()), Some(g));
         }
         assert_eq!(Group::parse("apt"), None);
+    }
+
+    #[test]
+    fn release_delays() {
+        let now: jiff::Timestamp = "2026-12-18T15:00:00Z".parse().unwrap();
+        let npm = |v: &str| {
+            let v = v.to_string();
+            delay_args(Delay::Npm, 3, now, move || Some(v))
+        };
+        assert_eq!(
+            npm("11.12.1"),
+            Some(vec!["--min-release-age=3".to_string()])
+        );
+        assert_eq!(
+            npm("11.10.0\n"),
+            Some(vec!["--min-release-age=3".to_string()])
+        );
+        assert_eq!(npm("11.9.4"), None);
+        assert_eq!(npm("10.9.2"), None);
+        assert_eq!(npm("garbage"), None);
+        assert_eq!(delay_args(Delay::Npm, 3, now, || None), None);
+        assert_eq!(
+            delay_args(Delay::Uv, 3, now, || None),
+            Some(vec![
+                "--exclude-newer".to_string(),
+                "2026-12-15T15:00:00Z".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn update_counts() {
+        assert_eq!(
+            Check::NpmOutdated.count(r#"{"typescript":{"current":"5.0.0"},"pnpm":{}}"#),
+            Some(2)
+        );
+        assert_eq!(Check::NpmOutdated.count(""), Some(0));
+        assert_eq!(Check::NpmOutdated.count("npm error"), None);
+        assert_eq!(
+            Check::MiseOutdated.count(r#"{"node":{"requested":"22"}}"#),
+            Some(1)
+        );
+        assert_eq!(
+            Check::UvOutdated.count(
+                "ruff v0.6.0 [latest: 0.8.1]\n- ruff\nblack v24.1.0 [latest: 24.2.0]\n- black\n"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            Check::CargoUpdateList.count(
+                "Package         Installed  Latest   Needs update\nripgrep         v14.0.0    v14.1.1  Yes\nfd-find         v10.2.0    v10.2.0  No\n"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            Check::GhDryRun.count(
+                "[dash]: would have upgraded from v4.1.0 to v4.2.0\n[copilot]: already up to date\n"
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn risky_dev_tools_are_opt_in() {
+        let ms = builtin(&Platform::test_linux("ID=ubuntu", false));
+        for name in ["gh-extensions", "asdf", "nix"] {
+            assert!(!get(&ms, name).default_enabled, "{name}");
+        }
+        assert!(get(&ms, "npm-global").steps[0].contains(&"--ignore-scripts".to_string()));
     }
 }
