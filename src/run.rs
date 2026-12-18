@@ -51,12 +51,67 @@ impl Context {
     }
 
     pub fn locate(&self, m: &Manager) -> Option<PathBuf> {
+        self.find(m).ok().flatten()
+    }
+
+    fn on_path(&self, m: &Manager) -> Option<PathBuf> {
+        if let Some(rel) = m.fixed {
+            return self.platform.wsl.then(|| sys::windows_exe(rel)).flatten();
+        }
         crate::locate::find(
             &m.program,
             &self.path_var,
             self.platform.wsl,
             m.windows_side,
         )
+    }
+
+    /// `Ok(None)`: not installed. `Err`: installed, but not somewhere it may run
+    /// as root from. Tasks that use sudo only come from root-owned directories,
+    /// whatever PATH says.
+    pub fn find(&self, m: &Manager) -> Result<Option<PathBuf>, String> {
+        if !m.sudo {
+            return Ok(self.on_path(m));
+        }
+        match crate::locate::find_trusted(&m.program) {
+            Ok(p) => Ok(Some(p)),
+            Err(why) => match self.on_path(m) {
+                Some(p) => Err(format!(
+                    "{} found only at {} ({why}); not running it as root",
+                    m.program,
+                    tilde(&p)
+                )),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// `(copy PATH would pick, trusted copy)` for sudo itself and every sudo
+    /// task, where they differ. Something placing a program ahead of the system
+    /// one is a classic way to hijack root.
+    fn shadowed(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut programs: Vec<&str> = vec!["sudo"];
+        programs.extend(
+            self.all
+                .iter()
+                .filter(|m| m.sudo)
+                .map(|m| m.program.as_str()),
+        );
+        let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for prog in programs {
+            let (Ok(trusted), Some(first)) = (
+                crate::locate::find_trusted(prog),
+                crate::locate::find(prog, &self.path_var, self.platform.wsl, false),
+            ) else {
+                continue;
+            };
+            if let Some(copy) = crate::locate::shadowing_copy(&first, &trusted) {
+                if !out.iter().any(|(c, _)| c == &copy) {
+                    out.push((copy, trusted));
+                }
+            }
+        }
+        out
     }
 
     fn health_settings(&self) -> health::Settings {
@@ -89,6 +144,16 @@ impl Context {
     }
 }
 
+/// `~/x` for paths under the home directory.
+fn tilde(p: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() && p.starts_with(&home) => {
+            format!("~/{}", p.strip_prefix(&home).unwrap_or(p).display())
+        }
+        _ => p.display().to_string(),
+    }
+}
+
 fn last_run(dir: Option<&Path>) -> Option<RunRecord> {
     state::recent(dir?, 1).into_iter().next()
 }
@@ -106,6 +171,33 @@ struct Planned {
     path: PathBuf,
     steps: Vec<Vec<String>>,
     skip: Option<String>,
+    /// Left for a run the user starts; reported, not a failure.
+    deferred: bool,
+}
+
+/// Adds the tool's release-delay flags to every step. True if a delay applies.
+fn apply_delay(m: &Manager, program: &Path, steps: &mut [Vec<String>], days: u32) -> bool {
+    let (Some(delay), true) = (m.delay, days > 0) else {
+        return false;
+    };
+    let npm_version = || sys::output(&program.to_string_lossy(), &["--version"]).map(|(_, v)| v);
+    match managers::delay_args(delay, days, Timestamp::now(), npm_version) {
+        Some(extra) => {
+            for s in steps.iter_mut() {
+                s.extend(extra.iter().cloned());
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Scheduled runs install dev tools only when they can hold back releases
+/// newer than `release_age_days`: that's how worms in npm or PyPI packages
+/// spread, within hours of a bad release. rustup's releases are signed.
+fn unattended_deferral(m: &Manager, delayed: bool, unattended: bool) -> Option<&'static str> {
+    (unattended && m.group == managers::Group::Dev && m.name != "rustup" && !delayed)
+        .then_some("left for a run you start: it can't skip brand-new releases")
 }
 
 pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
@@ -146,13 +238,45 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     // Locate and work out steps.
     let mut plan = Vec::new();
     for m in selected {
-        let Some(path) = ctx.locate(&m) else {
-            info!("{} not installed, skipping", m.name);
-            continue;
+        let path = match ctx.find(&m) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                info!("{} not installed, skipping", m.name);
+                continue;
+            }
+            Err(why) => {
+                plan.push(Planned {
+                    m,
+                    path: PathBuf::new(),
+                    steps: Vec::new(),
+                    skip: Some(why),
+                    deferred: false,
+                });
+                continue;
+            }
         };
-        let steps = m.expand(&path);
+        let mut steps = m.expand(&path);
         if steps.is_empty() {
             info!("{}: nothing to do", m.name);
+            continue;
+        }
+        let delayed = apply_delay(&m, &path, &mut steps, ctx.config.release_age_days());
+        if let Some(why) = unattended_deferral(&m, delayed, a.unattended) {
+            let waiting = m.check.and_then(|c| c.run(&path));
+            let why = match waiting {
+                Some(0) => format!("{why}; no updates waiting"),
+                Some(n) => {
+                    format!("{why}; {n} update(s) waiting, run maintain yourself to install them")
+                }
+                None => format!("{why}; run maintain yourself to update it"),
+            };
+            plan.push(Planned {
+                m,
+                path,
+                steps: Vec::new(),
+                skip: Some(why),
+                deferred: true,
+            });
             continue;
         }
         plan.push(Planned {
@@ -160,16 +284,22 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
             path,
             steps,
             skip: None,
+            deferred: false,
         });
     }
 
     // sudo: one prompt up front, or (unattended) only what sudoers allows.
     let root = sys::is_root();
     let mut keepalive = None;
-    let needs_sudo = |p: &Planned| p.m.sudo && !root;
+    let needs_sudo = |p: &Planned| p.m.sudo && !root && p.skip.is_none();
+    if !root && sys::sudo_path().is_none() {
+        for p in plan.iter_mut().filter(|p| p.m.sudo && p.skip.is_none()) {
+            p.skip = Some("no root-owned sudo found in /usr/bin or /bin".into());
+        }
+    }
     if !a.dry_run && plan.iter().any(needs_sudo) {
         if a.unattended {
-            for p in plan.iter_mut().filter(|p| p.m.sudo && !root) {
+            for p in plan.iter_mut().filter(|p| needs_sudo(p)) {
                 let allowed = p
                     .steps
                     .iter()
@@ -184,7 +314,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
                 keepalive = Some(sys::SudoKeepAlive::start());
             } else {
                 warn!("sudo authentication failed; skipping tasks that need it");
-                for p in plan.iter_mut().filter(|p| p.m.sudo) {
+                for p in plan.iter_mut().filter(|p| p.m.sudo && p.skip.is_none()) {
                     p.skip = Some("sudo authentication failed".into());
                 }
             }
@@ -206,8 +336,13 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     let mut reports = Vec::new();
     for p in &plan {
         if let Some(why) = &p.skip {
-            warn!("{}: skipped ({why})", p.m.name);
-            reports.push(Report::skipped(&p.m.name, p.m.group, why));
+            if p.deferred {
+                info!("{}: {why}", p.m.name);
+                reports.push(Report::deferred(&p.m.name, p.m.group, why));
+            } else {
+                warn!("{}: skipped ({why})", p.m.name);
+                reports.push(Report::skipped(&p.m.name, p.m.group, why));
+            }
             continue;
         }
         if a.dry_run {
@@ -337,7 +472,8 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
 
 fn print_list(ctx: &Context, selected: &[Manager]) {
     println!("Platform: {}\n", ctx.platform.describe());
-    println!("{:<16}{:<10}{:<6}PATH", "TASK", "GROUP", "RUNS");
+    let w = name_width(ctx.all.iter().map(|m| m.name.as_str()));
+    println!("{:<w$}{:<10}{:<6}PATH", "TASK", "GROUP", "RUNS");
     for m in &ctx.all {
         let runs = if selected.iter().any(|s| s.name == m.name) {
             "yes"
@@ -347,8 +483,17 @@ fn print_list(ctx: &Context, selected: &[Manager]) {
         let path = ctx
             .locate(m)
             .map_or_else(|| "not found".into(), |p| p.display().to_string());
-        println!("{:<16}{:<10}{runs:<6}{path}", m.name, m.group.name());
+        println!("{:<w$}{:<10}{runs:<6}{path}", m.name, m.group.name());
     }
+}
+
+/// Column width that fits the longest name plus a gap, and never narrower than 16.
+fn name_width<'a>(names: impl Iterator<Item = &'a str>) -> usize {
+    names
+        .map(|n| n.chars().count() + 2)
+        .max()
+        .unwrap_or(0)
+        .max(16)
 }
 
 fn print_record(r: &RunRecord, header: bool) {
@@ -365,8 +510,10 @@ fn print_record(r: &RunRecord, header: bool) {
     if r.tasks.is_empty() {
         println!("  nothing ran");
     }
+    let w = name_width(r.tasks.iter().map(|t| t.name.as_str()));
     for t in &r.tasks {
         let status = match &t.skipped {
+            Some(why) if t.deferred => format!("not run: {why}"),
             Some(why) => format!("skipped ({why})"),
             None if t.failed() == 0 => format!("{} ok", t.ok()),
             None => format!("{} ok, {} failed", t.ok(), t.failed()),
@@ -376,10 +523,11 @@ fn print_record(r: &RunRecord, header: bool) {
         } else {
             fmt_duration(t.ms())
         };
-        println!("  {:<16}{status:<24}{time}", t.name);
+        println!("  {:<w$}{status:<24}{time}", t.name);
         for s in t.steps.iter().filter(|s| !s.ok) {
             if let Some(e) = &s.error {
-                println!("      {}: {}", s.command, e.lines().last().unwrap_or(e));
+                let last = e.lines().last().unwrap_or(e);
+                println!("      {}: {}", s.command, sys::sanitize(last));
             }
         }
     }
@@ -401,6 +549,17 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
         &ctx.health_settings(),
         previous.map(|r| r.finished),
     );
+
+    for (copy, trusted) in ctx.shadowed() {
+        findings.push(Finding::warn(
+            "path shadowing",
+            format!(
+                "{} comes before {} on PATH; maintain ignores it for sudo, but check where it came from",
+                tilde(&copy),
+                trusted.display()
+            ),
+        ));
+    }
 
     if schedule::backend(&ctx.platform).is_some() {
         let scheduled = schedule::is_installed(&ctx.platform);
@@ -427,6 +586,16 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
                     )
                 });
             }
+            if Path::new(sudoers::PATH).exists() {
+                let listing = sys::output(&sys::sudo_program(), &["-n", "-ll"]);
+                if let Some(installed) =
+                    listing.and_then(|(_, out)| sudoers::parse_installed(&out, sudoers::PATH))
+                {
+                    for problem in sudoers::audit(&installed, &commands, sys::trusted_root_path) {
+                        findings.push(Finding::warn("sudoers rule", problem));
+                    }
+                }
+            }
         }
     }
 
@@ -437,9 +606,10 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
             serde_json::to_string_pretty(&findings).map_err(|e| e.to_string())?
         );
     } else {
+        let w = name_width(findings.iter().map(|f| f.check.as_str()));
         for f in &findings {
             let mark = if f.is_warn() { "!" } else { "✓" };
-            println!("{mark} {:<16}{}", f.check, f.message);
+            println!("{mark} {:<w$}{}", f.check, f.message);
         }
     }
 
@@ -547,4 +717,48 @@ pub fn sudoers_render(ctx: &Context) -> Result<String, String> {
     let user = sys::user_name().ok_or("can't determine the user name")?;
     let (commands, dynamic) = ctx.sudo_commands();
     sudoers::render(&user, &commands, &dynamic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_dev_tool_policy() {
+        let ms = managers::builtin(&crate::platform::Platform::test_linux("ID=ubuntu", false));
+        let get = |n: &str| ms.iter().find(|m| m.name == n).unwrap();
+        // A tool whose delay applied runs; rustup always runs; others wait.
+        assert_eq!(unattended_deferral(get("npm-global"), true, true), None);
+        assert!(
+            unattended_deferral(get("npm-global"), false, true).is_some(),
+            "npm too old for a delay"
+        );
+        assert_eq!(unattended_deferral(get("rustup"), false, true), None);
+        for n in ["pipx", "cargo-update", "mise"] {
+            assert!(unattended_deferral(get(n), false, true).is_some(), "{n}");
+            assert_eq!(
+                unattended_deferral(get(n), false, false),
+                None,
+                "{n} interactive"
+            );
+        }
+        assert_eq!(unattended_deferral(get("apt"), false, true), None);
+
+        let uv = get("uv-tools");
+        let mut steps = uv.steps.clone();
+        assert!(apply_delay(uv, Path::new("/usr/bin/uv"), &mut steps, 3));
+        assert!(steps[0].contains(&"--exclude-newer".to_string()));
+        let mut steps = uv.steps.clone();
+        assert!(!apply_delay(uv, Path::new("/usr/bin/uv"), &mut steps, 0));
+        assert_eq!(steps, uv.steps);
+    }
+
+    #[test]
+    fn tilde_paths() {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let p = PathBuf::from(home).join(".local/bin/apt-get");
+            assert_eq!(tilde(&p), "~/.local/bin/apt-get");
+        }
+        assert_eq!(tilde(Path::new("/usr/bin/x")), "/usr/bin/x");
+    }
 }

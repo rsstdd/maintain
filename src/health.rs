@@ -1,5 +1,6 @@
 //! Post-run health checks: reboot needed, disk space, failed services,
-//! firmware, Time Machine, WSL disk image size, and how long since the last run.
+//! firmware, Time Machine, WSL disk image size, resource use, Windows health
+//! (on WSL), and how long since the last run.
 
 use std::path::Path;
 
@@ -27,16 +28,16 @@ impl Finding {
     pub fn ok(check: &str, message: impl Into<String>) -> Self {
         Self {
             level: Level::Ok,
-            check: check.into(),
-            message: message.into(),
+            check: sys::sanitize(check),
+            message: sys::sanitize(&message.into()),
         }
     }
 
     pub fn warn(check: &str, message: impl Into<String>) -> Self {
         Self {
             level: Level::Warn,
-            check: check.into(),
-            message: message.into(),
+            check: sys::sanitize(check),
+            message: sys::sanitize(&message.into()),
         }
     }
 
@@ -52,6 +53,11 @@ pub struct Settings {
 }
 
 pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<Finding> {
+    // The Windows probe takes a few seconds; run it alongside the rest.
+    let warn = s.disk_warn_percent;
+    let windows = p
+        .wsl
+        .then(|| std::thread::spawn(move || crate::windows::run(warn)));
     let mut out = Vec::new();
     out.extend(reboot(p));
     out.extend(disk(p, s.disk_warn_percent));
@@ -61,6 +67,7 @@ pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<F
     out.extend(wsl_disk_image(p));
     out.extend(docker_volumes(s.docker_volume_warn));
     out.extend(crate::resources::run(p));
+    out.extend(windows.and_then(|h| h.join().ok()).unwrap_or_default());
     out.push(last_run_age(last_run, s.stale_after_days, Timestamp::now()));
     out
 }
@@ -310,7 +317,7 @@ fn wsl_disk_image(p: &Platform) -> Option<Finding> {
         distro.replace('\'', "''")
     );
     let (code, out) = sys::output(
-        "powershell.exe",
+        &sys::win(sys::POWERSHELL),
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
     let vhdx: u64 = out.trim().parse().ok().filter(|_| code == 0)?;
@@ -399,6 +406,12 @@ pub fn last_run_age(last: Option<Timestamp>, stale_days: u32, now: Timestamp) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn findings_are_sanitized() {
+        let f = Finding::warn("containers", "running: \x1b]0;owned\x07evil");
+        assert_eq!(f.message, "running: ?]0;owned?evil");
+    }
 
     #[test]
     fn df_parsing() {

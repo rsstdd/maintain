@@ -26,7 +26,7 @@ pub trait Runner {
 pub fn build_argv(m: &Manager, program: &Path, args: &[String], root: bool) -> Vec<String> {
     let mut argv = Vec::with_capacity(args.len() + 3);
     if m.sudo && !root {
-        argv.push("sudo".into());
+        argv.push(crate::sys::sudo_program());
         argv.push("-n".into());
     }
     argv.push(program.to_string_lossy().into_owned());
@@ -140,6 +140,10 @@ pub struct Report {
     /// Set when the task was selected and found but could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// Skipped on purpose (a dev tool left for a run you start yourself), so
+    /// not a problem.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 impl Report {
@@ -149,6 +153,14 @@ impl Report {
             group,
             steps: Vec::new(),
             skipped: Some(reason.into()),
+            deferred: false,
+        }
+    }
+
+    pub fn deferred(name: &str, group: Group, reason: &str) -> Self {
+        Self {
+            deferred: true,
+            ..Self::skipped(name, group, reason)
         }
     }
 
@@ -165,13 +177,17 @@ impl Report {
     }
 
     pub fn is_problem(&self) -> bool {
-        self.skipped.is_some() || self.failed() > 0
+        (self.skipped.is_some() && !self.deferred) || self.failed() > 0
     }
 }
 
 /// Human-readable step label: the task name and its arguments, without
 /// `-o <option>` pairs (apt's tuning flags) to keep summaries short.
 pub fn label(name: &str, args: &[String]) -> String {
+    // A PowerShell task's script is too long to show; its name says what it does.
+    if args.first().is_some_and(|a| a == "-NoProfile") {
+        return name.to_string();
+    }
     let mut shown = vec![name];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -198,6 +214,7 @@ pub fn run_manager(
         group: m.group,
         steps: Vec::with_capacity(steps.len()),
         skipped: None,
+        deferred: false,
     };
     for args in steps {
         let label = label(&m.name, args);
@@ -262,7 +279,7 @@ pub mod tests {
         assert_eq!(
             r.calls[0],
             [
-                "sudo",
+                crate::sys::sudo_program().as_str(),
                 "-n",
                 "/usr/bin/apt-get",
                 "-o",
@@ -270,6 +287,7 @@ pub mod tests {
                 "update"
             ]
         );
+        assert!(r.calls[0][0].starts_with('/'), "sudo by absolute path");
         assert!(r.calls[1].ends_with(&["upgrade".into(), "--with-new-pkgs".into(), "-y".into()]));
         assert!(r.calls[1].contains(&"Dpkg::Options::=--force-confold".into()));
         assert!(!r.calls.iter().flatten().any(|a| a == "dist-upgrade"));
@@ -292,7 +310,7 @@ pub mod tests {
             |_| {},
         );
         assert_eq!(r.calls[0][0], "/usr/bin/apt-get");
-        assert!(!r.calls.iter().flatten().any(|a| a == "sudo"));
+        assert!(!r.calls.iter().flatten().any(|a| a.ends_with("sudo")));
     }
 
     #[test]
@@ -312,6 +330,7 @@ pub mod tests {
         assert_eq!(report.steps[0].error.as_deref(), Some("boom"));
         assert!(report.is_problem());
         assert!(Report::skipped("x", Group::Dev, "why").is_problem());
+        assert!(!Report::deferred("x", Group::Dev, "later").is_problem());
     }
 
     #[test]
@@ -319,6 +338,15 @@ pub mod tests {
         let args: Vec<String> = ["-o", "A=1", "upgrade", "-y"].map(String::from).to_vec();
         assert_eq!(label("apt", &args), "apt upgrade -y");
         assert_eq!(label("x", &[]), "x");
+        let ps: Vec<String> = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Thing; ...",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(label("defender-scan", &ps), "defender-scan");
     }
 
     #[test]

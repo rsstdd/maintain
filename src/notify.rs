@@ -59,9 +59,10 @@ pub fn body(record: &RunRecord) -> String {
 }
 
 pub fn send(p: &Platform, title: &str, body: &str) -> Result<(), String> {
+    let powershell = crate::sys::win(crate::sys::POWERSHELL);
     let (program, args): (&str, Vec<String>) = if p.wsl {
         (
-            "powershell.exe",
+            powershell.as_str(),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -71,17 +72,7 @@ pub fn send(p: &Platform, title: &str, body: &str) -> Result<(), String> {
         )
     } else {
         match p.os {
-            Os::Mac => (
-                "osascript",
-                vec![
-                    "-e".into(),
-                    format!(
-                        "display notification {} with title {}",
-                        applescript_str(body),
-                        applescript_str(title)
-                    ),
-                ],
-            ),
+            Os::Mac => ("osascript", osascript_args(title, body)),
             Os::Linux => (
                 "notify-send",
                 vec!["--app-name=maintain".into(), title.into(), body.into()],
@@ -103,12 +94,50 @@ pub fn send(p: &Platform, title: &str, body: &str) -> Result<(), String> {
     }
 }
 
-fn applescript_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+/// The text goes in as script arguments, never into the script itself.
+fn osascript_args(title: &str, body: &str) -> Vec<String> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e",
+        "end run",
+        body,
+        title,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
-fn ps_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A PowerShell expression for `s` that can't break out of its string: the
+/// text is base64, whose alphabet has no quotes of any kind. (PowerShell also
+/// treats curly quotes as string delimiters, so escaping `'` isn't enough.)
+fn ps_text(s: &str) -> String {
+    format!(
+        "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}'))",
+        base64(s.as_bytes())
+    )
 }
 
 /// A Windows toast using built-in WinRT types (no PowerShell modules needed),
@@ -122,8 +151,8 @@ fn toast_script(title: &str, body: &str) -> String {
          $t.Item(1).AppendChild($x.CreateTextNode({})) > $null; \
          $id = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
          [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))",
-        ps_str(title),
-        ps_str(body)
+        ps_text(title),
+        ps_text(body)
     )
 }
 
@@ -154,12 +183,14 @@ mod tests {
                     group: Group::Updates,
                     steps: vec![step(true)],
                     skipped: None,
+                    deferred: false,
                 },
                 Report {
                     name: "snap".into(),
                     group: Group::Updates,
                     steps: vec![step(!failed)],
                     skipped: None,
+                    deferred: false,
                 },
             ],
             findings: (0..warnings)
@@ -192,8 +223,32 @@ mod tests {
 
     #[test]
     fn escaping() {
-        assert_eq!(applescript_str(r#"a "b" \c"#), r#""a \"b\" \\c""#);
-        assert_eq!(ps_str("it's"), "'it''s'");
-        assert!(toast_script("t", "b").contains("CreateTextNode('t')"));
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64("’".as_bytes()), "4oCZ");
+
+        // Quotes of every kind in the text never reach the script as text.
+        let evil = "x’; New-Item $env:TEMP\\pwned; ’ 'y' \"z\"";
+        let script = toast_script("title’", evil);
+        assert!(!script.contains("pwned") && !script.contains('’'));
+        assert!(script.contains(&base64(evil.as_bytes())));
+
+        let args = osascript_args("t", evil);
+        assert_eq!(args.last().map(String::as_str), Some("t"));
+        assert_eq!(args[args.len() - 2], evil);
+        assert!(args[..args.len() - 2].iter().all(|a| !a.contains("pwned")));
+    }
+
+    /// Shows a real notification whose text tries to inject a command.
+    /// Run with `cargo test live_notification -- --ignored` and check that no
+    /// `maintain-pwned` file appears in the Windows temp folder (on WSL).
+    #[test]
+    #[ignore]
+    fn live_notification() {
+        let p = crate::platform::Platform::detect();
+        let evil = "test ’; New-Item -Path $env:TEMP -Name maintain-pwned; ’ 'and' \"this\"";
+        send(&p, "maintain test ’;‘", evil).unwrap();
     }
 }
