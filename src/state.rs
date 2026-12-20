@@ -219,6 +219,9 @@ pub struct RunRecord {
     pub tasks: Vec<Report>,
     pub findings: Vec<Finding>,
     pub exit_code: u8,
+    /// The run's output log, when one was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<PathBuf>,
 }
 
 impl RunRecord {
@@ -231,6 +234,17 @@ impl RunRecord {
 
     pub fn failed_tasks(&self) -> usize {
         self.tasks.iter().filter(|t| t.is_problem()).count()
+    }
+
+    /// Packages added, removed or updated across the run's tasks.
+    pub fn changed_packages(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter_map(|t| match &t.changes {
+                Some(crate::inventory::TaskChanges::Recorded(c)) => Some(c.len()),
+                _ => None,
+            })
+            .sum()
     }
 
     pub fn warnings(&self) -> usize {
@@ -246,13 +260,28 @@ fn runs_dir(dir: &Path) -> PathBuf {
     dir.join("runs")
 }
 
+fn run_stem(started: Timestamp) -> String {
+    // Fixed-width millisecond timestamps sort lexically by time.
+    format!("run-{:013}", started.as_millisecond())
+}
+
+/// Creates the private output log for the run that started at `started`,
+/// next to where its record will be saved.
+pub fn open_log(dir: &Path, started: Timestamp) -> Result<(fs::File, PathBuf), String> {
+    secure_dir(dir)?;
+    let runs = runs_dir(dir);
+    secure_dir(&runs)?;
+    let path = runs.join(format!("{}.log", run_stem(started)));
+    let file = create_private_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((file, path))
+}
+
 /// Writes `record` and keeps only the newest `keep` runs.
 pub fn save(dir: &Path, record: &RunRecord, keep: usize) -> Result<PathBuf, String> {
     secure_dir(dir)?;
     let runs = runs_dir(dir);
     secure_dir(&runs)?;
-    // Fixed-width millisecond timestamps sort lexically by time.
-    let path = runs.join(format!("run-{:013}.json", record.started.as_millisecond()));
+    let path = runs.join(format!("{}.json", run_stem(record.started)));
     let json = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
     match fs::symlink_metadata(&path) {
         Ok(_) => {
@@ -272,7 +301,25 @@ pub fn save(dir: &Path, record: &RunRecord, keep: usize) -> Result<PathBuf, Stri
     for old in files.iter().take(files.len().saturating_sub(keep.max(1))) {
         let _ = fs::remove_file(old);
     }
+    prune_logs(&runs);
     Ok(path)
+}
+
+/// Removes logs whose run record is gone (pruned, or a run that never saved).
+fn prune_logs(runs: &Path) {
+    let Ok(entries) = fs::read_dir(runs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_log = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("run-") && n.ends_with(".log"));
+        if is_log && !path.with_extension("json").exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn run_files(runs: &Path) -> Result<Vec<PathBuf>, String> {
@@ -382,6 +429,7 @@ mod tests {
                 message: "/ is 97% full".into(),
             }],
             exit_code: 1,
+            log: None,
         }
     }
 
@@ -481,5 +529,55 @@ mod tests {
                 .contains("symlink")
         );
         assert_eq!(fs::read_to_string(save_target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn records_from_before_changes_and_logs_still_load() {
+        let json = r#"{"started":"2026-12-20T09:34:01Z","finished":"2026-12-20T09:35:45Z",
+            "platform":"Linux (ubuntu)","unattended":true,"dry_run":false,
+            "tasks":[{"name":"apt","group":"updates","steps":[{"command":"apt update","ok":true,"ms":5}]}],
+            "findings":[],"exit_code":0}"#;
+        let r: RunRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(r.log, None);
+        assert_eq!(r.tasks[0].changes, None);
+        assert_eq!(r.changed_packages(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logs_are_private_and_pruned_with_their_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut logs = Vec::new();
+        for i in 0..4 {
+            let r = record(1_766_000_000_000 + i * 1000);
+            let (mut f, path) = open_log(dir.path(), r.started).unwrap();
+            writeln!(f, "output {i}").unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                path.file_name().unwrap(),
+                &*format!("run-{:013}.log", r.started.as_millisecond())
+            );
+            logs.push(path);
+            save(dir.path(), &r, 2).unwrap();
+        }
+        assert!(
+            !logs[0].exists() && !logs[1].exists(),
+            "pruned with their records"
+        );
+        assert!(logs[2].exists() && logs[3].exists());
+        // A log whose run never saved (a crash) goes at the next save.
+        let (_, orphan) = open_log(
+            dir.path(),
+            Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
+        )
+        .unwrap();
+        save(dir.path(), &record(1_766_000_009_000), 2).unwrap();
+        assert!(!orphan.exists());
+        // A log is never silently reused.
+        assert!(open_log(dir.path(), record(1_766_000_003_000).started).is_err());
     }
 }

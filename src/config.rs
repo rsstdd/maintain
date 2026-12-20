@@ -246,6 +246,7 @@ impl Config {
                 fixed: None,
                 delay: None,
                 check: None,
+                inventory: None,
                 group: c.group,
                 dynamic: None,
                 steps: c.steps.clone(),

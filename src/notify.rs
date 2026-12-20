@@ -45,6 +45,13 @@ pub fn body(record: &RunRecord) -> String {
     if !failed.is_empty() {
         parts.push(format!("failed: {}", failed.join(", ")));
     }
+    let changed = record.changed_packages();
+    if changed > 0 {
+        parts.push(format!(
+            "{changed} package{} changed",
+            if changed == 1 { "" } else { "s" }
+        ));
+    }
     let mut out = parts.join("; ");
     for f in record.findings.iter().filter(|f| f.is_warn()).take(2) {
         out.push_str(&format!("\n{}", f.message));
@@ -184,6 +191,7 @@ mod tests {
                     steps: vec![step(true)],
                     skipped: None,
                     deferred: false,
+                    changes: None,
                 },
                 Report {
                     name: "snap".into(),
@@ -191,12 +199,14 @@ mod tests {
                     steps: vec![step(!failed)],
                     skipped: None,
                     deferred: false,
+                    changes: None,
                 },
             ],
             findings: (0..warnings)
                 .map(|i| Finding::warn("disk", format!("warning {i}")))
                 .collect(),
             exit_code: 0,
+            log: None,
         }
     }
 
@@ -250,5 +260,26 @@ mod tests {
         let p = crate::platform::Platform::detect();
         let evil = "test ’; New-Item -Path $env:TEMP -Name maintain-pwned; ’ 'and' \"this\"";
         send(&p, "maintain test ’;‘", evil).unwrap();
+    }
+
+    #[test]
+    fn body_counts_changed_packages() {
+        use crate::inventory::{Changes, Pkg, TaskChanges, Update};
+        let mut r = record(false, 0);
+        assert!(!body(&r).contains("changed"));
+        r.tasks[0].changes = Some(TaskChanges::Recorded(Changes {
+            updated: vec![Update {
+                name: "openssl".into(),
+                from: "1".into(),
+                to: "2".into(),
+            }],
+            added: vec![Pkg {
+                name: "linux-image".into(),
+                version: "6.8".into(),
+            }],
+            removed: Vec::new(),
+        }));
+        r.tasks[1].changes = Some(TaskChanges::Unavailable("snap down".into()));
+        assert_eq!(body(&r), "2 ok; 2 packages changed");
     }
 }

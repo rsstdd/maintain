@@ -747,6 +747,7 @@ mod tests {
             tasks,
             findings,
             exit_code,
+            log: None,
         }
     }
 
@@ -757,6 +758,7 @@ mod tests {
             steps: Vec::new(),
             skipped: None,
             deferred: false,
+            changes: None,
         }
     }
 

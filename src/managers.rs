@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::inventory::Inventory;
 use crate::platform::{Os, Platform};
 
 /// Every built-in task name on any platform. Config files and `--only`/`--skip`/`--with`
@@ -246,6 +247,8 @@ pub struct Manager {
     pub delay: Option<Delay>,
     /// Counts waiting updates without installing them.
     pub check: Option<Check>,
+    /// Lists what's installed, so a run records what the task changed.
+    pub inventory: Option<Inventory>,
     pub group: Group,
     pub dynamic: Option<Dynamic>,
     /// One argument list per step.
@@ -263,6 +266,7 @@ impl Manager {
             fixed: None,
             delay: None,
             check: None,
+            inventory: None,
             group,
             dynamic: None,
             steps: steps
@@ -279,6 +283,11 @@ impl Manager {
 
     fn check(mut self, c: Check) -> Self {
         self.check = Some(c);
+        self
+    }
+
+    fn inventory(mut self, i: Inventory) -> Self {
+        self.inventory = Some(i);
         self
     }
 
@@ -376,61 +385,73 @@ fn updates(p: &Platform) -> Vec<Manager> {
 
     if let (true, Some(d)) = (linux, &p.distro) {
         if d.is_any(&["debian", "ubuntu"]) {
-            out.push(Manager::new(
-                G,
-                "apt",
-                "apt-get",
-                true,
-                // Safe to run unattended:
-                // - wait for the dpkg lock (Ubuntu's unattended-upgrades may hold it)
-                // - keep locally edited config files instead of prompting
-                // - `upgrade --with-new-pkgs` installs new dependencies (e.g. kernels)
-                //   but, unlike dist-upgrade, never removes packages
-                &[
-                    &[APT_OPT, APT_WAIT_FOR_LOCK, "update"],
+            out.push(
+                Manager::new(
+                    G,
+                    "apt",
+                    "apt-get",
+                    true,
+                    // Safe to run unattended:
+                    // - wait for the dpkg lock (Ubuntu's unattended-upgrades may hold it)
+                    // - keep locally edited config files instead of prompting
+                    // - `upgrade --with-new-pkgs` installs new dependencies (e.g. kernels)
+                    //   but, unlike dist-upgrade, never removes packages
                     &[
-                        APT_OPT,
-                        APT_WAIT_FOR_LOCK,
-                        APT_OPT,
-                        "Dpkg::Options::=--force-confdef",
-                        APT_OPT,
-                        "Dpkg::Options::=--force-confold",
-                        "upgrade",
-                        "--with-new-pkgs",
-                        "-y",
+                        &[APT_OPT, APT_WAIT_FOR_LOCK, "update"],
+                        &[
+                            APT_OPT,
+                            APT_WAIT_FOR_LOCK,
+                            APT_OPT,
+                            "Dpkg::Options::=--force-confdef",
+                            APT_OPT,
+                            "Dpkg::Options::=--force-confold",
+                            "upgrade",
+                            "--with-new-pkgs",
+                            "-y",
+                        ],
+                        &[APT_OPT, APT_WAIT_FOR_LOCK, "autoremove", "-y"],
+                        &[APT_OPT, APT_WAIT_FOR_LOCK, "autoclean"],
                     ],
-                    &[APT_OPT, APT_WAIT_FOR_LOCK, "autoremove", "-y"],
-                    &[APT_OPT, APT_WAIT_FOR_LOCK, "autoclean"],
-                ],
-            ));
+                )
+                .inventory(Inventory::Dpkg),
+            );
         } else if d.is_any(&["fedora", "rhel", "centos"]) {
-            out.push(Manager::new(
-                G,
-                "dnf",
-                "dnf",
-                true,
-                &[
-                    &["upgrade", "--refresh", "-y"],
-                    &["autoremove", "-y"],
-                    &["clean", "packages"],
-                ],
-            ));
+            out.push(
+                Manager::new(
+                    G,
+                    "dnf",
+                    "dnf",
+                    true,
+                    &[
+                        &["upgrade", "--refresh", "-y"],
+                        &["autoremove", "-y"],
+                        &["clean", "packages"],
+                    ],
+                )
+                .inventory(Inventory::Rpm),
+            );
         } else if d.is_any(&["arch"]) {
-            out.push(Manager::new(
-                G,
-                "pacman",
-                "pacman",
-                true,
-                &[&["-Syu", "--noconfirm"], &["-Sc", "--noconfirm"]],
-            ));
+            out.push(
+                Manager::new(
+                    G,
+                    "pacman",
+                    "pacman",
+                    true,
+                    &[&["-Syu", "--noconfirm"], &["-Sc", "--noconfirm"]],
+                )
+                .inventory(Inventory::Pacman),
+            );
         } else if d.is_any(&["suse", "opensuse"]) {
-            out.push(Manager::new(
-                G,
-                "zypper",
-                "zypper",
-                true,
-                &[&["refresh"], &["update", "-y"]],
-            ));
+            out.push(
+                Manager::new(
+                    G,
+                    "zypper",
+                    "zypper",
+                    true,
+                    &[&["refresh"], &["update", "-y"]],
+                )
+                .inventory(Inventory::Rpm),
+            );
         }
     }
 
@@ -440,22 +461,25 @@ fn updates(p: &Platform) -> Vec<Manager> {
             steps.push(&["upgrade", "--cask"]);
         }
         steps.extend([&["missing"][..], &["cleanup"], &["autoremove"], &["doctor"]]);
-        out.push(Manager::new(G, "brew", "brew", false, &steps));
+        out.push(Manager::new(G, "brew", "brew", false, &steps).inventory(Inventory::Brew));
     }
 
     if linux {
-        out.push(Manager::new(G, "snap", "snap", true, &[&["refresh"]]));
-        out.push(Manager::new(
-            G,
-            "flatpak",
-            "flatpak",
-            false,
-            &[&["update", "-y"], &["uninstall", "--unused", "-y"]],
-        ));
+        out.push(Manager::new(G, "snap", "snap", true, &[&["refresh"]]).inventory(Inventory::Snap));
+        out.push(
+            Manager::new(
+                G,
+                "flatpak",
+                "flatpak",
+                false,
+                &[&["update", "-y"], &["uninstall", "--unused", "-y"]],
+            )
+            .inventory(Inventory::Flatpak),
+        );
     }
 
     if mac {
-        out.push(Manager::new(G, "mas", "mas", false, &[&["upgrade"]]));
+        out.push(Manager::new(G, "mas", "mas", false, &[&["upgrade"]]).inventory(Inventory::Mas));
         // List only: installing OS updates can force a restart, so that stays manual.
         out.push(Manager::new(
             G,
@@ -471,7 +495,7 @@ fn updates(p: &Platform) -> Vec<Manager> {
 fn dev(_: &Platform) -> Vec<Manager> {
     use Group::Dev as G;
     vec![
-        Manager::new(G, "rustup", "rustup", false, &[&["update"]]),
+        Manager::new(G, "rustup", "rustup", false, &[&["update"]]).inventory(Inventory::Rustup),
         Manager::new(
             G,
             "cargo-update",
@@ -479,9 +503,11 @@ fn dev(_: &Platform) -> Vec<Manager> {
             false,
             &[&["install-update", "-a"]],
         )
+        .inventory(Inventory::Cargo)
         .check(Check::CargoUpdateList),
-        Manager::new(G, "pipx", "pipx", false, &[&["upgrade-all"]]),
+        Manager::new(G, "pipx", "pipx", false, &[&["upgrade-all"]]).inventory(Inventory::Pipx),
         Manager::new(G, "uv-tools", "uv", false, &[&["tool", "upgrade", "--all"]])
+            .inventory(Inventory::Uv)
             .delay(Delay::Uv)
             .check(Check::UvOutdated),
         // Install scripts are how npm worms spread; `npm_ignore_scripts = false`
@@ -493,6 +519,7 @@ fn dev(_: &Platform) -> Vec<Manager> {
             false,
             &[&["update", "-g", "--ignore-scripts"]],
         )
+        .inventory(Inventory::Npm)
         .delay(Delay::Npm)
         .check(Check::NpmOutdated),
         // Extensions and plugins come straight from git repos, unreviewed.
@@ -503,12 +530,17 @@ fn dev(_: &Platform) -> Vec<Manager> {
             false,
             &[&["extension", "upgrade", "--all"]],
         )
+        .inventory(Inventory::Gh)
         .check(Check::GhDryRun)
         .opt_in(),
-        Manager::new(G, "mise", "mise", false, &[&["upgrade"]]).check(Check::MiseOutdated),
+        Manager::new(G, "mise", "mise", false, &[&["upgrade"]])
+            .inventory(Inventory::Mise)
+            .check(Check::MiseOutdated),
         Manager::new(G, "asdf", "asdf", false, &[&["plugin", "update", "--all"]]).opt_in(),
         // Nix setups vary too much (flakes, home-manager, nix-darwin) to run by default.
-        Manager::new(G, "nix", "nix", false, &[&["profile", "upgrade", "--all"]]).opt_in(),
+        Manager::new(G, "nix", "nix", false, &[&["profile", "upgrade", "--all"]])
+            .inventory(Inventory::Nix)
+            .opt_in(),
     ]
 }
 
