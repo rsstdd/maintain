@@ -54,10 +54,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
                     run::schedule_install(&ctx, *every, *print)
                 }
                 ScheduleCmd::Remove => schedule::remove(&ctx.platform).map(|_| 0),
-                ScheduleCmd::Status => {
-                    schedule::status(&ctx.platform)?;
-                    run::last(false)
-                }
+                ScheduleCmd::Status => schedule::status(&ctx),
             }
         }
         Some(Cmd::Sudoers { action }) => match action {

@@ -108,7 +108,13 @@ pub enum ScheduleCmd {
     },
     /// Remove the schedule
     Remove,
-    /// Show whether a schedule is installed and when it runs next
+    /// Check the schedule: scheduler state, next and last run, drift and the latest run
+    ///
+    /// Drift means the schedule runs a different executable or PATH than this
+    /// invocation, or a different frequency than `schedule.frequency` in the
+    /// config (only when that's set). Exits 0 when healthy; 1 when the schedule
+    /// is missing, disabled or drifted, or the latest maintain run failed; 2
+    /// when the scheduler can't be queried.
     Status,
 }
 

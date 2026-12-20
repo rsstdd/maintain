@@ -32,6 +32,132 @@ pub enum LockError {
     Io(String),
 }
 
+fn secure_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "{} must be a real directory, not a symlink",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = crate::sys::uid()
+            .and_then(|u| u.parse::<u32>().ok())
+            .ok_or_else(|| "could not determine the current user id".to_string())?;
+        if metadata.uid() != uid {
+            return Err(format!(
+                "{} is owned by uid {}, not the current user",
+                path.display(),
+                metadata.uid()
+            ));
+        }
+        ensure_safe_parents(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let secured = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if secured.uid() != uid || secured.mode() & 0o7777 != 0o700 {
+            return Err(format!(
+                "{} cannot provide private directory permissions",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "{}: private state permissions cannot be verified on this OS",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn ensure_safe_parents(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for parent in resolved.ancestors().skip(1) {
+        let metadata = fs::metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if metadata.mode() & 0o022 != 0 && !sticky {
+            return Err(format!(
+                "{} is writable by other users (uid {})",
+                parent.display(),
+                metadata.uid()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn secure_file(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "{} must be a regular file, not a symlink",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = crate::sys::uid()
+            .and_then(|u| u.parse::<u32>().ok())
+            .ok_or_else(|| "could not determine the current user id".to_string())?;
+        if metadata.uid() != uid {
+            return Err(format!(
+                "{} is owned by uid {}, not the current user",
+                path.display(),
+                metadata.uid()
+            ));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let secured = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if secured.uid() != uid || secured.mode() & 0o7777 != 0o600 {
+            return Err(format!(
+                "{} cannot provide private file permissions",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "{}: private state permissions cannot be verified on this OS",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = secure_file(path) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            error,
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
 /// Held for the length of a run; removes the lock file when dropped.
 #[derive(Debug)]
 pub struct Lock {
@@ -45,15 +171,16 @@ impl Lock {
 }
 
 fn acquire_with(dir: &Path, pid: u32, alive: impl Fn(u32) -> bool) -> Result<Lock, LockError> {
-    fs::create_dir_all(dir).map_err(|e| LockError::Io(format!("{}: {e}", dir.display())))?;
+    secure_dir(dir).map_err(LockError::Io)?;
     let path = dir.join("maintain.lock");
     for _ in 0..2 {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match create_private_file(&path) {
             Ok(mut f) => {
                 let _ = write!(f, "{pid}");
                 return Ok(Lock { path });
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                secure_file(&path).map_err(LockError::Io)?;
                 let holder = fs::read_to_string(&path)
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok());
@@ -121,44 +248,72 @@ fn runs_dir(dir: &Path) -> PathBuf {
 
 /// Writes `record` and keeps only the newest `keep` runs.
 pub fn save(dir: &Path, record: &RunRecord, keep: usize) -> Result<PathBuf, String> {
+    secure_dir(dir)?;
     let runs = runs_dir(dir);
-    fs::create_dir_all(&runs).map_err(|e| format!("{}: {e}", runs.display()))?;
+    secure_dir(&runs)?;
     // Fixed-width millisecond timestamps sort lexically by time.
     let path = runs.join(format!("run-{:013}.json", record.started.as_millisecond()));
     let json = serde_json::to_string_pretty(record).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            secure_file(&path)?;
+            fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut file =
+                create_private_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
 
-    let files = run_files(&runs);
+    let files = run_files(&runs)?;
     for old in files.iter().take(files.len().saturating_sub(keep.max(1))) {
         let _ = fs::remove_file(old);
     }
     Ok(path)
 }
 
-fn run_files(runs: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = fs::read_dir(runs)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("run-") && n.ends_with(".json"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+fn run_files(runs: &Path) -> Result<Vec<PathBuf>, String> {
+    secure_dir(runs)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(runs).map_err(|e| format!("{}: {e}", runs.display()))? {
+        let path = entry
+            .map_err(|e| format!("{}: {e}", runs.display()))?
+            .path();
+        let is_run = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("run-") && n.ends_with(".json"));
+        if is_run {
+            secure_file(&path)?;
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Up to `n` most recent runs, newest first. Unreadable files are skipped.
-pub fn recent(dir: &Path, n: usize) -> Vec<RunRecord> {
-    run_files(&runs_dir(dir))
+pub fn recent(dir: &Path, n: usize) -> Result<Vec<RunRecord>, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => secure_dir(dir)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let runs = runs_dir(dir);
+    match fs::symlink_metadata(&runs) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", runs.display())),
+    }
+    Ok(run_files(&runs)?
         .iter()
         .rev()
         .filter_map(|p| serde_json::from_str(&fs::read_to_string(p).ok()?).ok())
         .take(n)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -182,6 +337,18 @@ mod tests {
     fn lock_blocks_live_and_replaces_stale() {
         let dir = tempfile::tempdir().unwrap();
         let held = acquire_with(dir.path(), 100, |_| true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.path().join("maintain.lock"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         assert!(matches!(
             acquire_with(dir.path(), 200, |_| true),
             Err(LockError::Running(100))
@@ -224,18 +391,95 @@ mod tests {
         for i in 0..5 {
             save(dir.path(), &record(1_766_000_000_000 + i * 1000), 3).unwrap();
         }
-        let runs = recent(dir.path(), 10);
+        let runs = recent(dir.path(), 10).unwrap();
         assert_eq!(runs.len(), 3);
         assert_eq!(runs[0], record(1_766_000_004_000));
         assert_eq!(runs[0].failed_tasks(), 1);
         assert_eq!(runs[0].warnings(), 1);
         assert_eq!(runs[0].duration_ms(), 1500);
-        assert_eq!(recent(dir.path(), 1).len(), 1);
+        assert_eq!(recent(dir.path(), 1).unwrap().len(), 1);
     }
 
     #[test]
     fn empty_history() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(recent(dir.path(), 5).is_empty());
+        assert!(recent(dir.path(), 5).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_paths_are_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        save(dir.path(), &record(1_766_000_000_000), 3).unwrap();
+
+        let runs = dir.path().join("runs");
+        let file = run_files(&runs).unwrap().remove(0);
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&runs).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_paths_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let linked_state = dir.path().join("linked-state");
+        std::os::unix::fs::symlink(&target, &linked_state).unwrap();
+        assert!(recent(&linked_state, 1).unwrap_err().contains("symlink"));
+
+        let runs = dir.path().join("runs");
+        fs::create_dir(&runs).unwrap();
+        let linked_record = runs.join("run-0000000000001.json");
+        let target_record = dir.path().join("record.json");
+        fs::write(&target_record, "{}").unwrap();
+        std::os::unix::fs::symlink(&target_record, &linked_record).unwrap();
+        assert!(recent(dir.path(), 1).unwrap_err().contains("symlink"));
+
+        let linked_runs_state = dir.path().join("linked-runs-state");
+        fs::create_dir(&linked_runs_state).unwrap();
+        std::os::unix::fs::symlink(&target, linked_runs_state.join("runs")).unwrap();
+        assert!(
+            recent(&linked_runs_state, 1)
+                .unwrap_err()
+                .contains("symlink")
+        );
+
+        let lock_dir = dir.path().join("lock-state");
+        fs::create_dir(&lock_dir).unwrap();
+        let lock_target = dir.path().join("lock-target");
+        fs::write(&lock_target, "123").unwrap();
+        std::os::unix::fs::symlink(&lock_target, lock_dir.join("maintain.lock")).unwrap();
+        assert!(matches!(
+            acquire_with(&lock_dir, 456, |_| false),
+            Err(LockError::Io(error)) if error.contains("symlink")
+        ));
+
+        let save_dir = dir.path().join("save-state");
+        fs::create_dir(&save_dir).unwrap();
+        let save_runs = save_dir.join("runs");
+        fs::create_dir(&save_runs).unwrap();
+        let save_target = dir.path().join("save-target");
+        fs::write(&save_target, "untouched").unwrap();
+        let record_path = save_runs.join("run-1766000000000.json");
+        std::os::unix::fs::symlink(&save_target, &record_path).unwrap();
+        assert!(
+            save(&save_dir, &record(1_766_000_000_000), 3)
+                .unwrap_err()
+                .contains("symlink")
+        );
+        assert_eq!(fs::read_to_string(save_target).unwrap(), "untouched");
     }
 }

@@ -27,7 +27,7 @@ maintain last                # what happened last time
 
 Tasks are grouped. Tools that aren't installed are skipped.
 
-**updates**
+### updates
 
 | Task | Runs on | sudo | Steps |
 | --- | --- | --- | --- |
@@ -41,7 +41,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 | `mas` | macOS | no | upgrade (App Store apps) |
 | `softwareupdate` | macOS | no | -l (lists OS updates; installing them stays manual) |
 
-**dev**
+### dev
 
 | Task | Steps |
 | --- | --- |
@@ -57,7 +57,7 @@ Tasks are grouped. Tools that aren't installed are skipped.
 
 Most attacks through npm or PyPI packages spread within hours of a bad release, before it's pulled. So dev tools that can skip brand-new releases do (`release_age_days`, default 3), and scheduled runs only install dev tools that can: npm, uv tools, and rustup (whose releases are signed). The rest (pipx, cargo-update, mise, and any opt-in ones) are left for runs you start yourself, and the scheduled run reports how many updates are waiting.
 
-**cleanup**
+### cleanup
 
 | Task | Runs on | sudo | Steps |
 | --- | --- | --- | --- |
@@ -97,7 +97,7 @@ maintain --unattended          # never prompt (what the schedule runs)
 
 If a step needs sudo, you're asked for your password once at the start. A failed step is logged and the rest still run. The summary shows how long each task took, and a **Needs attention** list from the health checks.
 
-Exit codes: `0` all tasks succeeded, `1` a task failed or was skipped (for `doctor`: a warning was found), `2` bad flags or config, `3` another run is already in progress.
+Exit codes: `0` all tasks succeeded, `1` a task failed or was skipped (for `doctor`: a warning was found), `2` bad flags/config or unsafe state paths, `3` another run is already in progress.
 
 ## Health checks
 
@@ -148,6 +148,15 @@ maintain schedule remove
 
 The schedule runs the installed binary with the `PATH` you had at install time, so install with `cargo install --path .` first. On Linux, user timers only fire while you're logged in unless you run `loginctl enable-linger`. On WSL, the timer only fires while the distro is running.
 
+`maintain schedule status` checks the installed schedule and exits `0` when it's healthy, `1` when it's missing, disabled, has drifted, or the latest maintain run failed, and `2` when the scheduler can't be asked. It shows:
+
+- **State**: whether the scheduler has the job loaded and enabled.
+- **Next run, last attempt, last result**: as the scheduler reports them. launchd doesn't report run times, so those show as unavailable.
+- **Executable and PATH**: what the schedule runs, compared with the `maintain` you ran status from and your current `PATH`. A difference is drift; run `maintain schedule install` again to update it. Task Scheduler doesn't store a `PATH`.
+- **Frequency**: drift only when `schedule.frequency` is set in the config, so a schedule installed with `--every` isn't flagged.
+- **Latest run**: when it ran, whether it failed, which tasks failed and the warnings it found. "No run recorded yet" doesn't fail the status.
+- **Logs**: `journalctl --user -u maintain.service` (systemd), the agent's log file (launchd), or the task's History tab in Task Scheduler (WSL). `maintain last` and `maintain history` show run details.
+
 Scheduled runs send a desktop notification when something fails or needs attention (notify-send on Linux, Notification Center on macOS, a Windows toast on WSL).
 
 ### sudo for scheduled runs
@@ -170,6 +179,8 @@ maintain history -n 20   # one line per run
 WSL adds Windows folders such as `/mnt/c/...` to `PATH`, so a plain lookup can find Windows programs like a Windows `npm`. Inside WSL, maintain only looks for Linux tools outside `/mnt/<drive>/`, and only looks for Windows tools (`winget.exe`, `wsl.exe`, `powershell.exe`) inside it.
 
 Windows checks and tasks run through `powershell.exe` as your Windows user, without admin rights. The checks only read; together they add a few seconds to `maintain doctor`, run alongside the other checks.
+
+If a Windows health probe cannot run or returns incomplete output, `doctor` reports a warning instead of treating the missing results as healthy.
 
 ## Config
 
@@ -212,6 +223,7 @@ maintain runs unattended and sometimes as root, so it's built so that nothing yo
 - **sudo only for root-owned programs.** Tasks that need sudo, and `sudo` itself, are found only in `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin` and `/snap/bin`, whatever your `PATH` says, and only if the program and every folder above it are owned by root and writable only by root. A copy found only somewhere else (say a fake `apt-get` in `~/.local/bin`) is skipped with the reason. `maintain doctor` warns when such a copy comes first on your `PATH`.
 - **A tight sudoers rule.** `maintain sudoers install` allows exactly the commands maintain runs and refuses programs that aren't root-owned. `maintain doctor` warns if the installed rule allows anything more.
 - **The config can't widen root.** It can turn tasks that run as root off, but not change their steps, and custom tasks can't use sudo. maintain refuses a config file or folder that another user owns or can write.
+- **Private run state.** The state and history directories are owned by your user and restricted to that user (`0700` directories); lock and run history files use `0600`. maintain tightens permissions on owned paths and refuses symlinks, paths owned by another user, or filesystems that cannot enforce private permissions.
 - **Dev tools wait for releases to settle.** npm and uv tools skip releases under 3 days old, and npm runs no install scripts; see [Tasks](#tasks). Scheduled runs install only dev tools that can do this, and report the rest.
 - **Windows system programs at fixed paths.** `powershell.exe`, `wsl.exe` and `schtasks.exe` are used only from `C:\Windows\System32`, which needs admin to change. `winget` and `store.exe` live in your own `WindowsApps` folder by design.
 - **Untrusted text stays text.** Notifications get their text as data, never as part of a script, and control characters in findings (from process, container or app names) are replaced before they're printed.
