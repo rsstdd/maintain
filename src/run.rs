@@ -31,6 +31,12 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn schedule_path(&self) -> &std::ffi::OsStr {
+        &self.path_var
+    }
+}
+
+impl Context {
     pub fn load(config_path: Option<&Path>) -> Result<Self, String> {
         let platform = Platform::detect();
         let mut all = managers::builtin(&platform);
@@ -154,11 +160,14 @@ fn tilde(p: &Path) -> String {
     }
 }
 
-fn last_run(dir: Option<&Path>) -> Option<RunRecord> {
-    state::recent(dir?, 1).into_iter().next()
+fn last_run(dir: Option<&Path>) -> Result<Option<RunRecord>, String> {
+    match dir {
+        Some(dir) => Ok(state::recent(dir, 1)?.into_iter().next()),
+        None => Ok(None),
+    }
 }
 
-fn local(ts: Timestamp) -> String {
+pub fn local(ts: Timestamp) -> String {
     ts.to_zoned_datetime(TimeZone::system())
         .strftime("%Y-%m-%d %H:%M")
         .to_string()
@@ -218,8 +227,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
                 return Ok(EXIT_RUNNING);
             }
             Some(Err(LockError::Io(e))) => {
-                warn!("could not take the run lock: {e}");
-                None
+                return Err(format!("could not take the run lock: {e}"));
             }
             None => None,
         }
@@ -227,7 +235,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
 
     let started = Timestamp::now();
     info!("Platform: {}", ctx.platform.describe());
-    let previous = last_run(state_dir.as_deref());
+    let previous = last_run(state_dir.as_deref())?;
     if let Some(prev) = &previous {
         info!(
             "Last run {}",
@@ -543,7 +551,7 @@ fn print_record(r: &RunRecord, header: bool) {
 // ---------------------------------------------------------------- subcommands
 
 pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String> {
-    let previous = last_run(state::state_dir().as_deref());
+    let previous = last_run(state::state_dir().as_deref())?;
     let mut findings = health::run_all(
         &ctx.platform,
         &ctx.health_settings(),
@@ -631,11 +639,15 @@ pub fn doctor(ctx: &Context, json: bool, notify_flag: bool) -> Result<u8, String
         };
         notify::send(&ctx.platform, &title, &body)?;
     }
-    Ok(u8::from(!warnings.is_empty()))
+    Ok(doctor_exit_code(&findings))
+}
+
+fn doctor_exit_code(findings: &[Finding]) -> u8 {
+    u8::from(findings.iter().any(Finding::is_warn))
 }
 
 pub fn last(json: bool) -> Result<u8, String> {
-    let Some(r) = last_run(state::state_dir().as_deref()) else {
+    let Some(r) = last_run(state::state_dir().as_deref())? else {
         println!("No runs recorded yet.");
         return Ok(0);
     };
@@ -654,7 +666,7 @@ pub fn history(n: usize) -> Result<u8, String> {
     let Some(dir) = state::state_dir() else {
         return Err("can't find the state directory (HOME not set)".into());
     };
-    let runs = state::recent(&dir, n);
+    let runs = state::recent(&dir, n)?;
     if runs.is_empty() {
         println!("No runs recorded yet.");
     }
@@ -722,6 +734,15 @@ pub fn sudoers_render(ctx: &Context) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_warnings_set_failure_exit_code() {
+        assert_eq!(
+            doctor_exit_code(&[Finding::warn("probe", "unavailable")]),
+            1
+        );
+        assert_eq!(doctor_exit_code(&[Finding::ok("probe", "complete")]), 0);
+    }
 
     #[test]
     fn unattended_dev_tool_policy() {
