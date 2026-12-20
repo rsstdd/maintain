@@ -600,28 +600,65 @@ const WINDOWS_PROBE: &str = "$os = Get-CimInstance Win32_OperatingSystem; \
 
 fn windows_side() -> Vec<Finding> {
     let mut out = Vec::new();
-    if let Some((_, s)) = sys::output(
+    let probe = format!("{WINDOWS_PROBE}; \"probe_complete=resources\"");
+    out.extend(windows_resource_findings(sys::probe(
         &sys::win(sys::POWERSHELL),
-        &["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROBE],
-    ) {
-        out.extend(windows_findings(&parse_kv(&s)));
-    }
+        &["-NoProfile", "-NonInteractive", "-Command", &probe],
+        "probe_complete=resources",
+    )));
     let current = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
-    if let Ok(o) = Command::new(sys::win(sys::WSL))
+    match Command::new(sys::win(sys::WSL))
         .args(["-l", "--running", "-q"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
     {
-        let others = other_distros(&decode_utf16le(&o.stdout), &current);
-        if !others.is_empty() {
-            out.push(Finding::ok(
-                "wsl distros",
-                format!("also running: {}", others.join(", ")),
-            ));
+        Ok(o) if o.status.success() => {
+            let others = other_distros(&decode_utf16le(&o.stdout), &current);
+            if !others.is_empty() {
+                out.push(Finding::ok(
+                    "wsl distros",
+                    format!("also running: {}", others.join(", ")),
+                ));
+            }
         }
+        Ok(o) => out.push(Finding::warn(
+            "wsl distros",
+            format!(
+                "could not list running WSL distros: exited with {}",
+                o.status
+            ),
+        )),
+        Err(error) => out.push(Finding::warn(
+            "wsl distros",
+            format!("could not list running WSL distros: {error}"),
+        )),
     }
     out
+}
+
+fn windows_resource_findings(result: Result<String, String>) -> Vec<Finding> {
+    match result {
+        Ok(s) => {
+            let kv = parse_kv(&s);
+            let has_memory = ["free_kb", "total_kb"].iter().all(|required| {
+                kv.iter().any(|(key, value)| {
+                    key == required && value.parse::<u64>().is_ok_and(|amount| amount > 0)
+                })
+            });
+            if has_memory {
+                windows_findings(&kv)
+            } else {
+                vec![Finding::warn(
+                    "windows resources probe",
+                    "could not check Windows memory and virtual machines: required system data is missing",
+                )]
+            }
+        }
+        Err(error) => vec![Finding::warn(
+            "windows resources probe",
+            format!("could not check Windows memory and virtual machines: {error}"),
+        )],
+    }
 }
 
 #[cfg(test)]
@@ -800,5 +837,26 @@ mod tests {
         let tight = windows_findings(&parse_kv("free_kb=2000000\ntotal_kb=50000000\n"));
         assert!(tight[0].is_warn());
         assert!(windows_findings(&[]).is_empty());
+    }
+
+    #[test]
+    fn windows_resource_probe_failure_is_a_warning() {
+        let findings = windows_resource_findings(Err("returned incomplete output".into()));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].is_warn());
+        assert_eq!(findings[0].check, "windows resources probe");
+        assert!(findings[0].message.contains("incomplete output"));
+    }
+
+    #[test]
+    fn windows_resource_probe_requires_memory_data() {
+        let findings = windows_resource_findings(Ok("probe_complete=resources\n".into()));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].is_warn());
+        assert!(
+            findings[0]
+                .message
+                .contains("required system data is missing")
+        );
     }
 }
