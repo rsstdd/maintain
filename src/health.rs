@@ -67,9 +67,24 @@ pub fn run_all(p: &Platform, s: &Settings, last_run: Option<Timestamp>) -> Vec<F
     out.extend(wsl_disk_image(p));
     out.extend(docker_volumes(s.docker_volume_warn));
     out.extend(crate::resources::run(p));
-    out.extend(windows.and_then(|h| h.join().ok()).unwrap_or_default());
+    if let Some(windows) = windows {
+        match windows.join() {
+            Ok(Ok(findings)) => out.extend(findings),
+            Ok(Err(error)) => out.push(windows_probe_failure(error)),
+            Err(_) => out.push(windows_probe_failure(
+                "Windows health check stopped unexpectedly",
+            )),
+        }
+    }
     out.push(last_run_age(last_run, s.stale_after_days, Timestamp::now()));
     out
+}
+
+fn windows_probe_failure(error: impl Into<String>) -> Finding {
+    Finding::warn(
+        "windows health probe",
+        format!("could not check Windows health: {}", error.into()),
+    )
 }
 
 // ---------------------------------------------------------------- reboot
@@ -411,6 +426,14 @@ mod tests {
     fn findings_are_sanitized() {
         let f = Finding::warn("containers", "running: \x1b]0;owned\x07evil");
         assert_eq!(f.message, "running: ?]0;owned?evil");
+    }
+
+    #[test]
+    fn windows_probe_failures_are_warnings() {
+        let finding = windows_probe_failure("returned incomplete output");
+        assert!(finding.is_warn());
+        assert_eq!(finding.check, "windows health probe");
+        assert!(finding.message.contains("incomplete output"));
     }
 
     #[test]

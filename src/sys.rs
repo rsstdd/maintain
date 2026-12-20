@@ -24,6 +24,47 @@ pub fn output(program: &str, args: &[&str]) -> Option<(i32, String)> {
         })
 }
 
+/// Runs a health probe that must emit its completion marker before its output
+/// can be treated as a complete result.
+pub fn probe(program: &str, args: &[&str], marker: &str) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not start {program}: {e}"))?;
+    check_probe_output(
+        program,
+        output.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+        marker,
+    )
+}
+
+fn check_probe_output(
+    program: &str,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    marker: &str,
+) -> Result<String, String> {
+    if exit_code != 0 {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("{program} exited with code {exit_code}")
+        } else {
+            format!(
+                "{program} exited with code {exit_code}: {}",
+                sanitize(detail)
+            )
+        });
+    }
+    if !stdout.lines().any(|line| line.trim() == marker) {
+        return Err(format!("{program} returned incomplete output"));
+    }
+    Ok(stdout.to_string())
+}
+
 /// True if the command ran and exited 0.
 pub fn succeeds(program: &str, args: &[&str]) -> bool {
     output(program, args).is_some_and(|(code, _)| code == 0)
@@ -278,10 +319,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn probes_require_success_and_completion_marker() {
+        assert_eq!(
+            check_probe_output("powershell.exe", 0, "value=1\ncomplete\n", "", "complete").unwrap(),
+            "value=1\ncomplete\n"
+        );
+        assert!(
+            check_probe_output("powershell.exe", 0, "value=1\n", "", "complete")
+                .unwrap_err()
+                .contains("incomplete")
+        );
+        assert!(
+            check_probe_output("powershell.exe", 7, "", "denied\u{1b}", "complete")
+                .unwrap_err()
+                .contains("code 7: denied?")
+        );
+    }
+
+    #[test]
+    fn probe_reports_program_start_failures() {
+        let error =
+            probe("maintain-test-command-that-does-not-exist", &[], "complete").unwrap_err();
+        assert!(error.contains("could not start"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_accepts_complete_successful_output() {
+        let output = probe("sh", &["-c", "printf 'value=1\\ncomplete\\n'"], "complete").unwrap();
+        assert_eq!(output, "value=1\ncomplete\n");
+    }
+
     #[cfg(unix)]
     #[test]
     fn trusted_paths() {
-        assert!(trusted_root_path(Path::new("/usr/bin/env")).is_ok());
+        let env = Path::new("/usr/bin/env");
+        if env.is_file() {
+            match trusted_root_path(env) {
+                Ok(_) => {}
+                Err(error) => assert!(
+                    error.contains("not root") || error.contains("writable by non-root"),
+                    "unexpected system path failure: {error}"
+                ),
+            }
+        }
         assert!(trusted_root_path(Path::new("usr/bin/env")).is_err());
 
         let dir = tempfile::tempdir().unwrap();

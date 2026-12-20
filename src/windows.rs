@@ -95,15 +95,40 @@ if ($bin) { "recycle_bytes=$(($bin.Items() | ForEach-Object { $_.ExtendedPropert
 $design = (Get-CimInstance -Namespace root/wmi BatteryStaticData | Select-Object -First 1).DesignedCapacity
 $full = (Get-CimInstance -Namespace root/wmi BatteryFullChargedCapacity | Select-Object -First 1).FullChargedCapacity
 if ($design -and $full) { "battery=$full|$design" }
+"probe_complete=health"
 "#;
 
-pub fn run(disk_warn_percent: u8) -> Vec<Finding> {
-    sys::output(
-        &sys::win(sys::POWERSHELL),
-        &["-NoProfile", "-NonInteractive", "-Command", PROBE],
+pub fn run(disk_warn_percent: u8) -> Result<Vec<Finding>, String> {
+    probe_findings(
+        sys::probe(
+            &sys::win(sys::POWERSHELL),
+            &["-NoProfile", "-NonInteractive", "-Command", PROBE],
+            "probe_complete=health",
+        ),
+        disk_warn_percent,
     )
-    .map(|(_, out)| findings(&Probe::new(&parse_kv(&out)), disk_warn_percent))
-    .unwrap_or_default()
+}
+
+fn probe_findings(
+    result: Result<String, String>,
+    disk_warn_percent: u8,
+) -> Result<Vec<Finding>, String> {
+    let out = result?;
+    let kv = parse_kv(&out);
+    let probe = Probe::new(&kv);
+    if !has_required_data(&probe) {
+        return Err("returned incomplete output (required Windows system data is missing)".into());
+    }
+    Ok(findings(&probe, disk_warn_percent))
+}
+
+fn has_required_data(probe: &Probe<'_>) -> bool {
+    ["reboot", "windows_old"]
+        .iter()
+        .all(|key| probe.flag(key).is_some())
+        && ["uptime_days", "cores", "total_bytes"]
+            .iter()
+            .all(|key| probe.num(key).is_some_and(|value| value > 0))
 }
 
 struct Probe<'a> {
@@ -762,5 +787,19 @@ windows_old=False
     #[test]
     fn empty_probe_claims_nothing() {
         assert_eq!(run_probe(""), Vec::new());
+    }
+
+    #[test]
+    fn probe_failure_is_returned_to_health_checks() {
+        let error =
+            probe_findings(Err("powershell.exe exited with code 1".into()), 85).unwrap_err();
+        assert!(error.contains("exited with code 1"));
+    }
+
+    #[test]
+    fn missing_required_probe_data_is_reported() {
+        let output = "probe_complete=health\n".to_string();
+        let error = probe_findings(Ok(output), 85).unwrap_err();
+        assert!(error.contains("required Windows system data is missing"));
     }
 }
