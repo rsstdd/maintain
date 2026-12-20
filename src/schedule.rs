@@ -318,37 +318,8 @@ pub fn is_installed(p: &Platform) -> bool {
     }
 }
 
-/// Prints whether a schedule is installed and when it runs next.
-pub fn status(p: &Platform) -> Result<(), String> {
-    let Some(b) = backend(p) else {
-        println!("No supported scheduler on this system.");
-        return Ok(());
-    };
-    if !is_installed(p) {
-        println!("Not scheduled. Run `maintain schedule install`.");
-        return Ok(());
-    }
-    match b {
-        Backend::Systemd => {
-            let _ = Command::new("systemctl")
-                .args(["--user", "list-timers", "maintain.timer", "--no-pager"])
-                .status();
-        }
-        Backend::Launchd => {
-            let uid = crate::sys::uid().unwrap_or_default();
-            println!("Installed: {}", plist_path()?.display());
-            let _ = Command::new("launchctl")
-                .args(["print", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
-                .status();
-        }
-        Backend::TaskScheduler => {
-            let _ = Command::new(crate::sys::win(crate::sys::SCHTASKS))
-                .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
-                .status();
-        }
-    }
-    Ok(())
-}
+mod status;
+pub use status::status;
 
 #[cfg(test)]
 mod tests {
