@@ -12,10 +12,11 @@ use log::{error, info, warn};
 use crate::cli::{self, RunArgs};
 use crate::config::{self, Config};
 use crate::health::{self, Finding};
+use crate::inventory::{self, TaskChanges};
 use crate::managers::{self, Manager};
 use crate::notify;
 use crate::platform::Platform;
-use crate::runner::{self, DryRun, Event, Report, Runner, StepResult, SystemRunner};
+use crate::runner::{self, DryRun, Event, Report, RunLog, Runner, StepResult, SystemRunner};
 use crate::schedule;
 use crate::state::{self, Lock, LockError, RunRecord};
 use crate::sudoers;
@@ -167,6 +168,12 @@ fn last_run(dir: Option<&Path>) -> Result<Option<RunRecord>, String> {
     }
 }
 
+pub fn local_seconds(ts: Timestamp) -> String {
+    ts.to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
 pub fn local(ts: Timestamp) -> String {
     ts.to_zoned_datetime(TimeZone::system())
         .strftime("%Y-%m-%d %H:%M")
@@ -236,6 +243,17 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     let started = Timestamp::now();
     info!("Platform: {}", ctx.platform.describe());
     let previous = last_run(state_dir.as_deref())?;
+    let run_log = match (&state_dir, a.dry_run) {
+        (Some(dir), false) => match state::open_log(dir, started) {
+            Ok(log) => Some(log),
+            Err(e) => {
+                warn!("could not create the run log: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let log_path = run_log.as_ref().map(|(_, p)| p.clone());
     if let Some(prev) = &previous {
         info!(
             "Last run {}",
@@ -332,7 +350,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
     let mut runner: Box<dyn Runner> = if a.dry_run {
         Box::new(DryRun { to_stderr: a.json })
     } else {
-        Box::new(SystemRunner::new(a.verbose))
+        Box::new(SystemRunner::new(a.verbose).with_log(run_log.map(|(f, p)| RunLog::new(f, p))))
     };
     let bars = !a.dry_run && !a.json && !a.unattended && std::io::stderr().is_terminal();
     let style = ProgressStyle::with_template(
@@ -381,37 +399,38 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
         };
         runner.attach(&pb);
 
-        let report =
-            runner::run_manager(
-                &p.m,
-                &p.steps,
-                &p.path,
-                root,
-                runner.as_mut(),
-                |event| match event {
-                    Event::Start(label) => {
-                        pb.set_message(label.to_string());
-                        if !bars {
-                            info!("running {label}");
+        let mut task =
+            || {
+                runner::run_manager(&p.m, &p.steps, &p.path, root, runner.as_mut(), |event| {
+                    match event {
+                        Event::Start(label) => {
+                            pb.set_message(label.to_string());
+                            if !bars {
+                                info!("running {label}");
+                            }
+                        }
+                        Event::Done(label, StepResult::Ok, ms) => {
+                            if bars {
+                                pb.println(format!("[+] {label} ({})", fmt_duration(ms)));
+                            } else {
+                                info!("[+] {label} ({})", fmt_duration(ms));
+                            }
+                            pb.inc(1);
+                        }
+                        Event::Done(label, StepResult::Failed(why), _) => {
+                            if bars {
+                                pb.println(format!("[!] {label}"));
+                            }
+                            pb.suspend(|| error!("{label}: {why}"));
+                            pb.inc(1);
                         }
                     }
-                    Event::Done(label, StepResult::Ok, ms) => {
-                        if bars {
-                            pb.println(format!("[+] {label} ({})", fmt_duration(ms)));
-                        } else {
-                            info!("[+] {label} ({})", fmt_duration(ms));
-                        }
-                        pb.inc(1);
-                    }
-                    Event::Done(label, StepResult::Failed(why), _) => {
-                        if bars {
-                            pb.println(format!("[!] {label}"));
-                        }
-                        pb.suspend(|| error!("{label}: {why}"));
-                        pb.inc(1);
-                    }
-                },
-            );
+                })
+            };
+        let report = match p.m.inventory {
+            Some(inv) => runner::with_changes(|| inv.snapshot(&p.path), task),
+            None => task(),
+        };
         pb.finish_and_clear();
         reports.push(report);
     }
@@ -437,6 +456,7 @@ pub fn run(ctx: &Context, a: &RunArgs) -> Result<u8, String> {
         tasks: reports,
         findings,
         exit_code,
+        log: log_path,
     };
 
     if !a.dry_run {
@@ -505,8 +525,18 @@ fn name_width<'a>(names: impl Iterator<Item = &'a str>) -> usize {
 }
 
 fn print_record(r: &RunRecord, header: bool) {
+    print!("{}", render_record(r, header));
+}
+
+/// Changes listed per task in a run summary before pointing at `maintain changes`.
+const CHANGES_SHOWN: usize = 10;
+
+fn render_record(r: &RunRecord, header: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     if header {
-        println!(
+        let _ = writeln!(
+            out,
             "Run at {}{}{}, took {}",
             local(r.started),
             if r.unattended { " (scheduled)" } else { "" },
@@ -514,9 +544,9 @@ fn print_record(r: &RunRecord, header: bool) {
             fmt_duration(r.duration_ms())
         );
     }
-    println!("\nSummary");
+    let _ = writeln!(out, "\nSummary");
     if r.tasks.is_empty() {
-        println!("  nothing ran");
+        let _ = writeln!(out, "  nothing ran");
     }
     let w = name_width(r.tasks.iter().map(|t| t.name.as_str()));
     for t in &r.tasks {
@@ -531,21 +561,70 @@ fn print_record(r: &RunRecord, header: bool) {
         } else {
             fmt_duration(t.ms())
         };
-        println!("  {:<w$}{status:<24}{time}", t.name);
+        let changed = match &t.changes {
+            Some(TaskChanges::Recorded(c)) if !c.is_empty() => c.summary(),
+            Some(TaskChanges::Unavailable(_)) => "changes unavailable".into(),
+            _ => String::new(),
+        };
+        let line = format!("  {:<w$}{status:<24}{time:<10}{changed}", t.name);
+        let _ = writeln!(out, "{}", line.trim_end());
         for s in t.steps.iter().filter(|s| !s.ok) {
             if let Some(e) = &s.error {
                 let last = e.lines().last().unwrap_or(e);
-                println!("      {}: {}", s.command, sys::sanitize(last));
+                let _ = writeln!(out, "      {}: {}", s.command, sys::sanitize(last));
+            }
+        }
+    }
+    let changed: Vec<&Report> = r
+        .tasks
+        .iter()
+        .filter(|t| match &t.changes {
+            Some(TaskChanges::Recorded(c)) => !c.is_empty(),
+            Some(TaskChanges::Unavailable(_)) => true,
+            None => false,
+        })
+        .collect();
+    if !changed.is_empty() {
+        let _ = writeln!(out, "\nChanges");
+        for t in changed {
+            match &t.changes {
+                Some(TaskChanges::Recorded(c)) => {
+                    let _ = writeln!(out, "  {}", t.name);
+                    let lines = c.lines();
+                    for l in lines.iter().take(CHANGES_SHOWN) {
+                        let _ = writeln!(out, "    {}", sys::sanitize(l));
+                    }
+                    if lines.len() > CHANGES_SHOWN {
+                        let _ = writeln!(
+                            out,
+                            "    …and {} more (`maintain changes`)",
+                            lines.len() - CHANGES_SHOWN
+                        );
+                    }
+                }
+                Some(TaskChanges::Unavailable(why)) => {
+                    let _ = writeln!(
+                        out,
+                        "  {}: changes unavailable: {}",
+                        t.name,
+                        sys::sanitize(why)
+                    );
+                }
+                None => {}
             }
         }
     }
     let warnings: Vec<&Finding> = r.findings.iter().filter(|f| f.is_warn()).collect();
     if !warnings.is_empty() {
-        println!("\nNeeds attention");
+        let _ = writeln!(out, "\nNeeds attention");
         for f in warnings {
-            println!("  ! {}", f.message);
+            let _ = writeln!(out, "  ! {}", f.message);
         }
     }
+    if let Some(log) = &r.log {
+        let _ = writeln!(out, "\nLog: {}", tilde(log));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- subcommands
@@ -646,11 +725,24 @@ fn doctor_exit_code(findings: &[Finding]) -> u8 {
     u8::from(findings.iter().any(Finding::is_warn))
 }
 
-pub fn last(json: bool) -> Result<u8, String> {
+pub fn last(json: bool, show_log: bool) -> Result<u8, String> {
     let Some(r) = last_run(state::state_dir().as_deref())? else {
         println!("No runs recorded yet.");
         return Ok(0);
     };
+    if show_log {
+        let Some(path) = &r.log else {
+            println!("The latest run kept no log.");
+            return Ok(0);
+        };
+        return match std::fs::read(path) {
+            Ok(bytes) => {
+                print!("{}", sys::sanitize_log(&String::from_utf8_lossy(&bytes)));
+                Ok(0)
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        };
+    }
     if json {
         println!(
             "{}",
@@ -658,6 +750,124 @@ pub fn last(json: bool) -> Result<u8, String> {
         );
     } else {
         print_record(&r, true);
+    }
+    Ok(0)
+}
+
+/// Runs to read for `maintain changes`; more than history ever keeps.
+const ALL_RUNS: usize = 100_000;
+
+/// `7d` → 7 days. Only days, to keep it simple to type.
+fn parse_days(since: &str) -> Result<i64, String> {
+    since
+        .strip_suffix('d')
+        .and_then(|n| n.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("--since takes a number of days such as 7d, not {since:?}"))
+}
+
+#[derive(serde::Serialize)]
+struct ChangeEntry<'a> {
+    started: Timestamp,
+    unattended: bool,
+    task: &'a str,
+    #[serde(flatten)]
+    changes: &'a TaskChanges,
+}
+
+/// The recorded changes in `runs` (newest first) since `cutoff`, optionally
+/// only for packages whose name contains `package`.
+fn change_entries<'a>(
+    runs: &'a [RunRecord],
+    cutoff: Timestamp,
+    package: Option<&str>,
+) -> Vec<(ChangeEntry<'a>, Option<inventory::Changes>)> {
+    let mut out = Vec::new();
+    for r in runs.iter().filter(|r| r.started >= cutoff && !r.dry_run) {
+        for t in &r.tasks {
+            let Some(changes) = &t.changes else { continue };
+            let filtered = match (changes, package) {
+                (TaskChanges::Recorded(c), Some(p)) => Some(c.matching(p)),
+                (TaskChanges::Recorded(c), None) => Some(c.clone()),
+                (TaskChanges::Unavailable(_), Some(_)) => continue,
+                (TaskChanges::Unavailable(_), None) => None,
+            };
+            if filtered.as_ref().is_some_and(inventory::Changes::is_empty) {
+                continue;
+            }
+            out.push((
+                ChangeEntry {
+                    started: r.started,
+                    unattended: r.unattended,
+                    task: &t.name,
+                    changes,
+                },
+                filtered,
+            ));
+        }
+    }
+    out
+}
+
+fn render_changes(entries: &[(ChangeEntry, Option<inventory::Changes>)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut current = None;
+    for (e, filtered) in entries {
+        if current != Some(e.started) {
+            current = Some(e.started);
+            let _ = writeln!(
+                out,
+                "{}{}",
+                local(e.started),
+                if e.unattended { " (scheduled)" } else { "" }
+            );
+        }
+        match (filtered, e.changes) {
+            (Some(c), _) => {
+                let _ = writeln!(out, "  {}: {}", e.task, c.summary());
+                for l in c.lines() {
+                    let _ = writeln!(out, "    {}", sys::sanitize(&l));
+                }
+            }
+            (None, TaskChanges::Unavailable(why)) => {
+                let _ = writeln!(
+                    out,
+                    "  {}: changes unavailable: {}",
+                    e.task,
+                    sys::sanitize(why)
+                );
+            }
+            (None, TaskChanges::Recorded(_)) => {}
+        }
+    }
+    out
+}
+
+pub fn changes(since: &str, package: Option<&str>, json: bool) -> Result<u8, String> {
+    let days = parse_days(since)?;
+    let Some(dir) = state::state_dir() else {
+        return Err("can't find the state directory (HOME not set)".into());
+    };
+    let runs = state::recent(&dir, ALL_RUNS)?;
+    let cutoff = Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(days * 24))
+        .map_err(|e| e.to_string())?;
+    let entries = change_entries(&runs, cutoff, package);
+    if json {
+        let list: Vec<&ChangeEntry> = entries.iter().map(|(e, _)| e).collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+        );
+    } else if entries.is_empty() {
+        println!(
+            "No package changes recorded in the last {days} day{}{}.",
+            if days == 1 { "" } else { "s" },
+            package.map_or_else(String::new, |p| format!(" for {p:?}"))
+        );
+    } else {
+        print!("{}", render_changes(&entries));
     }
     Ok(0)
 }
@@ -781,5 +991,164 @@ mod tests {
             assert_eq!(tilde(&p), "~/.local/bin/apt-get");
         }
         assert_eq!(tilde(Path::new("/usr/bin/x")), "/usr/bin/x");
+    }
+
+    fn change_record(started_s: i64, changes: Vec<(&str, Option<TaskChanges>)>) -> RunRecord {
+        RunRecord {
+            started: Timestamp::from_second(started_s).unwrap(),
+            finished: Timestamp::from_second(started_s + 60).unwrap(),
+            platform: "Linux (ubuntu)".into(),
+            unattended: true,
+            dry_run: false,
+            tasks: changes
+                .into_iter()
+                .map(|(name, c)| Report {
+                    name: name.into(),
+                    group: managers::Group::Updates,
+                    steps: vec![runner::StepRecord {
+                        command: format!("{name} upgrade"),
+                        ok: true,
+                        ms: 1000,
+                        error: None,
+                    }],
+                    skipped: None,
+                    deferred: false,
+                    changes: c,
+                })
+                .collect(),
+            findings: Vec::new(),
+            exit_code: 0,
+            log: None,
+        }
+    }
+
+    fn updates(n: usize) -> inventory::Changes {
+        inventory::Changes {
+            updated: (0..n)
+                .map(|i| inventory::Update {
+                    name: format!("pkg{i:02}"),
+                    from: "1".into(),
+                    to: "2".into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn summary_shows_changes_and_the_log() {
+        let mut r = change_record(
+            1_800_000_000,
+            vec![
+                ("apt", Some(TaskChanges::Recorded(updates(12)))),
+                (
+                    "npm-global",
+                    Some(TaskChanges::Unavailable("npm ls failed".into())),
+                ),
+                (
+                    "rustup",
+                    Some(TaskChanges::Recorded(inventory::Changes::default())),
+                ),
+                ("journal", None),
+            ],
+        );
+        r.log = Some(PathBuf::from("/tmp/x/run-1.log"));
+        let out = render_record(&r, false);
+        let apt = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("apt"))
+            .unwrap();
+        assert!(apt.ends_with("12 updated"), "{apt}");
+        let npm = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("npm-global"))
+            .unwrap();
+        assert!(npm.ends_with("changes unavailable"), "{npm}");
+        let rustup = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("rustup"))
+            .unwrap();
+        assert!(rustup.ends_with("1s"), "no changes, no note: {rustup}");
+
+        let changes = out.split("\nChanges\n").nth(1).unwrap();
+        assert!(changes.contains("    pkg00 1 → 2"));
+        assert!(changes.contains("    pkg09 1 → 2"));
+        assert!(!changes.contains("pkg10"));
+        assert!(changes.contains("…and 2 more (`maintain changes`)"));
+        assert!(changes.contains("  npm-global: changes unavailable: npm ls failed"));
+        assert!(!changes.contains("rustup") && !changes.contains("journal"));
+        assert!(out.trim_end().ends_with("Log: /tmp/x/run-1.log"));
+
+        let quiet = change_record(1_800_000_000, vec![("journal", None)]);
+        let out = render_record(&quiet, false);
+        assert!(!out.contains("Changes") && !out.contains("Log:"));
+    }
+
+    #[test]
+    fn changes_filter_by_date_and_package() {
+        let ssl = |from: &str, to: &str| {
+            TaskChanges::Recorded(inventory::Changes {
+                updated: vec![
+                    inventory::Update {
+                        name: "openssl".into(),
+                        from: from.into(),
+                        to: to.into(),
+                    },
+                    inventory::Update {
+                        name: "curl".into(),
+                        from: "8.5".into(),
+                        to: "8.6".into(),
+                    },
+                ],
+                ..Default::default()
+            })
+        };
+        let mut dry = change_record(1_800_000_300, vec![("apt", Some(ssl("0", "9")))]);
+        dry.dry_run = true;
+        let runs = vec![
+            dry,
+            change_record(1_800_000_200, vec![("apt", Some(ssl("3.0.14", "3.0.15")))]),
+            change_record(
+                1_800_000_100,
+                vec![(
+                    "npm-global",
+                    Some(TaskChanges::Unavailable("npm ls failed".into())),
+                )],
+            ),
+            change_record(1_700_000_000, vec![("apt", Some(ssl("3.0.12", "3.0.13")))]),
+        ];
+        let cutoff = Timestamp::from_second(1_799_000_000).unwrap();
+
+        let all = change_entries(&runs, cutoff, None);
+        assert_eq!(all.len(), 2, "dry runs and old runs are left out");
+        let text = render_changes(&all);
+        assert!(
+            text.contains("  apt: 2 updated\n    openssl 3.0.14 → 3.0.15\n    curl 8.5 → 8.6"),
+            "{text}"
+        );
+        assert!(text.contains("  npm-global: changes unavailable: npm ls failed"));
+        assert!(!text.contains("3.0.13"));
+
+        let ssl_only = change_entries(&runs, cutoff, Some("SSL"));
+        assert_eq!(ssl_only.len(), 1);
+        let text = render_changes(&ssl_only);
+        assert!(
+            text.contains("apt: 1 updated") && !text.contains("curl"),
+            "{text}"
+        );
+
+        assert!(change_entries(&runs, cutoff, Some("zzz")).is_empty());
+        let json = serde_json::to_value(&all[0].0).unwrap();
+        assert_eq!(json["task"], "apt");
+        assert_eq!(json["recorded"]["updated"][0]["name"], "openssl");
+    }
+
+    #[test]
+    fn since_takes_days() {
+        assert_eq!(parse_days("7d").unwrap(), 7);
+        assert_eq!(parse_days("30d").unwrap(), 30);
+        for bad in ["7", "0d", "-1d", "2w", "d"] {
+            assert!(parse_days(bad).is_err(), "{bad}");
+        }
     }
 }

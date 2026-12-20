@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod health;
+mod inventory;
 mod locate;
 mod managers;
 mod notify;
@@ -45,7 +46,12 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
     match &cli.command {
         None => run::run(&ctx()?, &cli.run),
         Some(Cmd::Doctor { json, notify }) => run::doctor(&ctx()?, *json, *notify),
-        Some(Cmd::Last { json }) => run::last(*json),
+        Some(Cmd::Last { json, log }) => run::last(*json, *log),
+        Some(Cmd::Changes {
+            since,
+            package,
+            json,
+        }) => run::changes(since, package.as_deref(), *json),
         Some(Cmd::History { n }) => run::history(*n),
         Some(Cmd::Schedule { action }) => {
             let ctx = ctx()?;

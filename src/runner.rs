@@ -1,12 +1,15 @@
 //! Runs a task's steps and records the results.
 
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use indicatif::ProgressBar;
 use serde::{Deserialize, Serialize};
 
+use crate::inventory::{Packages, TaskChanges, diff};
 use crate::managers::{Group, Manager};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,14 +51,105 @@ pub fn display(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// A run's private output log. Steps stop being logged once it passes
+/// [`LOG_CAP`]; the run itself carries on.
+pub struct RunLog {
+    file: File,
+    path: PathBuf,
+    cap: u64,
+    full: bool,
+}
+
+pub const LOG_CAP: u64 = 10 * 1024 * 1024;
+
+/// Lines of a failed step's output kept as its error.
+const ERROR_TAIL: usize = 5;
+
+impl RunLog {
+    pub fn new(file: File, path: PathBuf) -> Self {
+        Self {
+            file,
+            path,
+            cap: LOG_CAP,
+            full: false,
+        }
+    }
+
+    fn header(&mut self, argv: &[String]) -> std::io::Result<()> {
+        let now = crate::run::local_seconds(jiff::Timestamp::now());
+        writeln!(self.file, "\n== {}  ({now})", display(argv))
+    }
+
+    fn end(&mut self) -> std::io::Result<u64> {
+        self.file.seek(SeekFrom::End(0))
+    }
+
+    /// The last lines written since `from`.
+    fn tail(&self, from: u64) -> String {
+        let mut text = String::new();
+        if let Ok(mut f) = File::open(&self.path) {
+            if f.seek(SeekFrom::Start(from)).is_ok() {
+                let _ = f.take(LOG_CAP).read_to_string(&mut text);
+            }
+        }
+        last_lines(&text, ERROR_TAIL)
+    }
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn failed(status: std::process::ExitStatus, tail: &str) -> StepResult {
+    StepResult::Failed(if tail.is_empty() {
+        format!("exited with {status}")
+    } else {
+        format!("exited with {status}: {tail}")
+    })
+}
+
 pub struct SystemRunner {
     pub verbose: bool,
     bar: Option<ProgressBar>,
+    log: Option<RunLog>,
 }
 
 impl SystemRunner {
     pub fn new(verbose: bool) -> Self {
-        Self { verbose, bar: None }
+        Self {
+            verbose,
+            bar: None,
+            log: None,
+        }
+    }
+
+    /// Sends each step's output to `log` instead of discarding it.
+    pub fn with_log(mut self, log: Option<RunLog>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// Runs `cmd` with its stdout and stderr appended to the log, in order.
+    fn run_logged(&mut self, mut cmd: Command, argv: &[String]) -> Option<StepResult> {
+        let log = self.log.as_mut().filter(|l| !l.full)?;
+        log.header(argv).ok()?;
+        let from = log.end().ok()?;
+        let (out, err) = (log.file.try_clone().ok()?, log.file.try_clone().ok()?);
+        let status = cmd.stdin(Stdio::null()).stdout(out).stderr(err).status();
+        if log.end().is_ok_and(|end| end >= log.cap) {
+            let _ = writeln!(
+                log.file,
+                "\n== log truncated at {} MiB; later steps aren't logged",
+                log.cap / (1024 * 1024)
+            );
+            log.full = true;
+        }
+        Some(match status {
+            Ok(s) if s.success() => StepResult::Ok,
+            Ok(s) => failed(s, &log.tail(from)),
+            Err(e) => StepResult::Failed(format!("failed to start: {e}")),
+        })
     }
 }
 
@@ -69,6 +163,11 @@ impl Runner for SystemRunner {
         cmd.args(&argv[1..]);
 
         if self.verbose {
+            if let Some(log) = self.log.as_mut().filter(|l| !l.full) {
+                let _ = log.header(argv).and_then(|_| {
+                    writeln!(log.file, "(output shown live with --verbose, not logged)")
+                });
+            }
             let status = match &self.bar {
                 Some(bar) => bar.suspend(|| cmd.status()),
                 None => cmd.status(),
@@ -80,6 +179,15 @@ impl Runner for SystemRunner {
             };
         }
 
+        if self.log.as_ref().is_some_and(|l| !l.full) {
+            if let Some(result) = self.run_logged(cmd, argv) {
+                return result;
+            }
+            // The log couldn't be written: run as if there were none.
+            cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+        }
+
         match cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -87,16 +195,10 @@ impl Runner for SystemRunner {
             .output()
         {
             Ok(out) if out.status.success() => StepResult::Ok,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let lines: Vec<&str> = stderr.trim().lines().collect();
-                let tail = lines[lines.len().saturating_sub(5)..].join("\n");
-                StepResult::Failed(if tail.is_empty() {
-                    format!("exited with {}", out.status)
-                } else {
-                    format!("exited with {}: {tail}", out.status)
-                })
-            }
+            Ok(out) => failed(
+                out.status,
+                &last_lines(&String::from_utf8_lossy(&out.stderr), ERROR_TAIL),
+            ),
             Err(e) => StepResult::Failed(format!("failed to start: {e}")),
         }
     }
@@ -144,6 +246,9 @@ pub struct Report {
     /// not a problem.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
+    /// What the task changed; `None` when it has no package listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<TaskChanges>,
 }
 
 impl Report {
@@ -154,6 +259,7 @@ impl Report {
             steps: Vec::new(),
             skipped: Some(reason.into()),
             deferred: false,
+            changes: None,
         }
     }
 
@@ -215,6 +321,7 @@ pub fn run_manager(
         steps: Vec::with_capacity(steps.len()),
         skipped: None,
         deferred: false,
+        changes: None,
     };
     for args in steps {
         let label = label(&m.name, args);
@@ -233,6 +340,22 @@ pub fn run_manager(
             },
         });
     }
+    report
+}
+
+/// Runs `task` between two package listings and records the difference.
+/// A listing that fails leaves the changes unavailable, never the task failed.
+pub fn with_changes(
+    mut snapshot: impl FnMut() -> Result<Packages, String>,
+    task: impl FnOnce() -> Report,
+) -> Report {
+    let before = snapshot();
+    let mut report = task();
+    let changes = before.and_then(|b| snapshot().map(|a| diff(&b, &a)));
+    report.changes = Some(match changes {
+        Ok(c) => TaskChanges::Recorded(c),
+        Err(why) => TaskChanges::Unavailable(why),
+    });
     report
 }
 
@@ -355,5 +478,142 @@ pub mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(display(&argv), r"'/mnt/c/Program Files/x.exe' a 'it'\''s'");
+    }
+
+    fn report(name: &str) -> Report {
+        Report::skipped(name, Group::Updates, "x")
+    }
+
+    fn pkgs(pairs: &[(&str, &str)]) -> Packages {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn changes_are_recorded_around_the_task() {
+        let mut snaps = vec![
+            Ok(pkgs(&[("openssl", "3.0.13")])),
+            Ok(pkgs(&[("openssl", "3.0.15")])),
+        ]
+        .into_iter();
+        let mut ran = false;
+        let r = with_changes(
+            || snaps.next().unwrap(),
+            || {
+                ran = true;
+                report("apt")
+            },
+        );
+        assert!(ran);
+        let Some(TaskChanges::Recorded(c)) = r.changes else {
+            panic!("{:?}", r.changes)
+        };
+        assert_eq!(c.lines(), ["openssl 3.0.13 → 3.0.15"]);
+    }
+
+    #[test]
+    fn a_failed_listing_leaves_changes_unavailable() {
+        // Before fails: the task still runs, and no second listing is taken.
+        let mut calls = 0;
+        let r = with_changes(
+            || {
+                calls += 1;
+                Err("dpkg-query not found".to_string())
+            },
+            || report("apt"),
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            r.changes,
+            Some(TaskChanges::Unavailable("dpkg-query not found".into()))
+        );
+        assert_eq!(
+            r.skipped.as_deref(),
+            Some("x"),
+            "the task's own result is kept"
+        );
+
+        // After fails.
+        let mut snaps = vec![Ok(Packages::new()), Err("boom".to_string())].into_iter();
+        let r = with_changes(|| snaps.next().unwrap(), || report("apt"));
+        assert_eq!(r.changes, Some(TaskChanges::Unavailable("boom".into())));
+    }
+
+    #[cfg(unix)]
+    fn log_runner(dir: &Path, cap: u64) -> (SystemRunner, PathBuf) {
+        let path = dir.join("run.log");
+        let file = File::create(&path).unwrap();
+        let mut log = RunLog::new(file, path.clone());
+        log.cap = cap;
+        (SystemRunner::new(false).with_log(Some(log)), path)
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Vec<String> {
+        vec!["sh".into(), "-c".into(), script.into()]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steps_are_logged_in_order_with_their_own_error_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, path) = log_runner(dir.path(), LOG_CAP);
+        assert_eq!(
+            r.run(&sh("echo first; echo oops >&2; echo second")),
+            StepResult::Ok
+        );
+        let failed = r.run(&sh("echo a; echo b >&2; exit 3"));
+        let StepResult::Failed(why) = failed else {
+            panic!("{failed:?}")
+        };
+        assert!(why.starts_with("exited with exit status: 3"), "{why}");
+        assert!(why.ends_with(": a\nb"), "only this step's output: {why}");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let first = log.find("first").unwrap();
+        assert!(
+            first < log.find("oops").unwrap()
+                && log.find("oops").unwrap() < log.find("second").unwrap()
+        );
+        assert_eq!(log.matches("\n== sh -c ").count(), 2, "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_stops_at_its_cap_and_steps_still_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut r, path) = log_runner(dir.path(), 1024 * 1024);
+        assert_eq!(
+            r.run(&sh("head -c 1100000 /dev/zero | tr '\\0' x")),
+            StepResult::Ok
+        );
+        assert_eq!(r.run(&sh("echo after-cap")), StepResult::Ok);
+        let StepResult::Failed(why) = r.run(&sh("echo gone; echo late-error >&2; exit 1")) else {
+            panic!("should fail")
+        };
+        assert!(why.contains("late-error"), "falls back to stderr: {why}");
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("log truncated at 1 MiB"));
+        assert!(!log.contains("after-cap"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verbose_steps_are_noted_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, path) = log_runner(dir.path(), LOG_CAP);
+        let mut r = SystemRunner { verbose: true, ..r };
+        assert_eq!(r.run(&["true".to_string()]), StepResult::Ok);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("== true"));
+        assert!(log.contains("not logged"));
+    }
+
+    #[test]
+    fn old_reports_still_load() {
+        let json = r#"{"name":"apt","group":"updates","steps":[]}"#;
+        let r: Report = serde_json::from_str(json).unwrap();
+        assert_eq!(r.changes, None);
     }
 }

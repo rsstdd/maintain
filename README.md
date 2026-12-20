@@ -21,11 +21,12 @@ maintain doctor              # health checks only
 maintain sudoers install     # let scheduled runs do the steps that need sudo
 maintain schedule install    # run weekly (systemd timer, launchd, or Task Scheduler)
 maintain last                # what happened last time
+maintain changes             # which packages changed this week
 ```
 
 ## Tasks
 
-Tasks are grouped. Tools that aren't installed are skipped.
+Tasks are grouped. Tools that aren't installed are skipped. Every task in the updates and dev groups except `softwareupdate` and `asdf` records which packages it changed; see [What changed](#what-changed).
 
 ### updates
 
@@ -171,8 +172,32 @@ Each run is saved to `~/.local/state/maintain/runs/` (or `$XDG_STATE_HOME/mainta
 
 ```sh
 maintain last            # the most recent run (--json for the raw record)
+maintain last --log      # its full command output
 maintain history -n 20   # one line per run
 ```
+
+### What changed
+
+Before and after each update task, maintain lists what that package manager has installed (`dpkg-query`, `rpm`, `pacman -Q`, `brew info --installed`, `npm ls -g`, `cargo install --list` and so on; all read-only, no sudo), and saves the difference with the run. The run summary shows a count per task and the first changes:
+
+```
+Changes
+  apt
+    openssl 3.0.13 → 3.0.15
+    + linux-image-6.8.0-51-generic 6.8.0-51.52
+```
+
+To answer "what changed, and when?" later:
+
+```sh
+maintain changes                                # the last 7 days
+maintain changes --since 30d --package openssl  # when did openssl change?
+maintain changes --json
+```
+
+If a listing fails, the task still runs and its changes show as unavailable, with the reason. Scheduled-run notifications include how many packages changed.
+
+Each run's full command output is saved next to its record as `run-<time>.log`, readable only by you (`0600`) and pruned along with the run. A log stops at 10 MiB. With `--verbose`, output goes to the terminal instead and the log notes that.
 
 ## WSL notes
 
@@ -226,7 +251,7 @@ maintain runs unattended and sometimes as root, so it's built so that nothing yo
 - **Private run state.** The state and history directories are owned by your user and restricted to that user (`0700` directories); lock and run history files use `0600`. maintain tightens permissions on owned paths and refuses symlinks, paths owned by another user, or filesystems that cannot enforce private permissions.
 - **Dev tools wait for releases to settle.** npm and uv tools skip releases under 3 days old, and npm runs no install scripts; see [Tasks](#tasks). Scheduled runs install only dev tools that can do this, and report the rest.
 - **Windows system programs at fixed paths.** `powershell.exe`, `wsl.exe` and `schtasks.exe` are used only from `C:\Windows\System32`, which needs admin to change. `winget` and `store.exe` live in your own `WindowsApps` folder by design.
-- **Untrusted text stays text.** Notifications get their text as data, never as part of a script, and control characters in findings (from process, container or app names) are replaced before they're printed.
+- **Untrusted text stays text.** Notifications get their text as data, never as part of a script, and control characters in findings (from process, container or app names) are replaced before they're printed. `maintain last --log` drops terminal escape sequences from saved output before printing it.
 
 ## Logging
 

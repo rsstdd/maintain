@@ -76,6 +76,21 @@ pub enum Cmd {
         /// Print the run record as JSON
         #[arg(long)]
         json: bool,
+        /// Print the run's full command output instead
+        #[arg(long, conflicts_with = "json")]
+        log: bool,
+    },
+    /// List the packages runs installed, updated or removed
+    Changes {
+        /// How far back to look, in days
+        #[arg(long, default_value = "7d", value_name = "DAYS")]
+        since: String,
+        /// Only packages whose name contains this
+        #[arg(long, value_name = "NAME")]
+        package: Option<String>,
+        /// Print the changes as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List recent runs
     History {

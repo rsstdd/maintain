@@ -277,6 +277,50 @@ pub fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Command output made safe to print: carriage returns (progress bars)
+/// become line breaks, ANSI escape sequences are dropped, and any other
+/// control character is replaced as in [`sanitize`].
+pub fn sanitize_log(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // CSI: ESC [ params final-byte; OSC: ESC ] ... BEL or ESC \.
+                match chars.peek() {
+                    Some('[') => {
+                        chars.next();
+                        for n in chars.by_ref() {
+                            if ('\u{40}'..='\u{7e}').contains(&n) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(n) = chars.next() {
+                            if n == '\u{7}' || (n == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        chars.next();
+                    }
+                }
+            }
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    sanitize(&out)
+}
+
 /// `2m14s`, `12s`, `0.4s`.
 pub fn fmt_duration(ms: u64) -> String {
     let secs = ms / 1000;
@@ -419,5 +463,14 @@ mod tests {
         assert_eq!(fmt_ago(60), "1 minute ago");
         assert_eq!(fmt_ago(7200), "2 hours ago");
         assert_eq!(fmt_ago(3 * 86_400 + 5), "3 days ago");
+    }
+
+    #[test]
+    fn logs_are_made_printable() {
+        assert_eq!(sanitize_log("a\r\nb\rc"), "a\nb\nc");
+        assert_eq!(sanitize_log("\u{1b}[1;32mok\u{1b}[0m done"), "ok done");
+        assert_eq!(sanitize_log("\u{1b}]0;title\u{7}x"), "x");
+        assert_eq!(sanitize_log("\u{1b}]8;;http://x\u{1b}\\link"), "link");
+        assert_eq!(sanitize_log("bell\u{7}"), "bell?");
     }
 }
