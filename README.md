@@ -52,7 +52,7 @@ Tasks are grouped. Tools that aren't installed are skipped. Every task in the up
 | `uv-tools` | `uv tool upgrade --all`, skipping releases under 3 days old |
 | `npm-global` | `npm update -g --ignore-scripts`, skipping releases under 3 days old (npm 11.10+) |
 | `gh-extensions` | `gh extension upgrade --all` (**opt-in**: extensions come straight from git repos) |
-| `mise` | upgrade |
+| `mise` | `mise self-update` (unless a package manager such as Homebrew installed mise), upgrade |
 | `asdf` | plugin update --all (**opt-in**: plugins come straight from git repos) |
 | `nix` | `nix profile upgrade --all` (**opt-in**: Nix setups vary) |
 

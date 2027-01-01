@@ -122,6 +122,8 @@ pub enum Dynamic {
     SnapRevisions,
     /// The static steps, but only if the Docker daemon is reachable.
     DockerRunning,
+    /// The static steps, after updating mise itself if it can do that.
+    MiseSelfUpdate,
 }
 
 /// How a tool can be told to skip releases newer than some age, so a
@@ -350,8 +352,35 @@ impl Manager {
                     .is_ok_and(|s| s.success());
                 if up { self.steps.clone() } else { Vec::new() }
             }
+            Some(Dynamic::MiseSelfUpdate) => {
+                // Exits 1 when it finds any problem, so read stdout either way.
+                let can = Command::new(program)
+                    .args(["doctor", "--json"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .is_ok_and(|o| mise_can_self_update(&String::from_utf8_lossy(&o.stdout)));
+                let mut steps = self.steps.clone();
+                if can {
+                    // Plugins come straight from git repos, unreviewed.
+                    steps.insert(
+                        0,
+                        ["self-update", "--yes", "--no-plugins"]
+                            .map(String::from)
+                            .to_vec(),
+                    );
+                }
+                steps
+            }
         }
     }
+}
+
+/// Whether `mise doctor --json` says mise can update itself. It can't when a
+/// package manager such as Homebrew installed it, and that one updates it then.
+fn mise_can_self_update(doctor: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(doctor)
+        .is_ok_and(|v| v["self_update_available"] == true)
 }
 
 /// `(name, revision)` of every disabled revision in `snap list --all` output.
@@ -535,7 +564,8 @@ fn dev(_: &Platform) -> Vec<Manager> {
         .opt_in(),
         Manager::new(G, "mise", "mise", false, &[&["upgrade"]])
             .inventory(Inventory::Mise)
-            .check(Check::MiseOutdated),
+            .check(Check::MiseOutdated)
+            .dynamic(Dynamic::MiseSelfUpdate),
         Manager::new(G, "asdf", "asdf", false, &[&["plugin", "update", "--all"]]).opt_in(),
         // Nix setups vary too much (flakes, home-manager, nix-darwin) to run by default.
         Manager::new(G, "nix", "nix", false, &[&["profile", "upgrade", "--all"]])
@@ -747,6 +777,28 @@ snapd   2.63            21759  latest/stable    canonical✓  snapd
             ]
         );
         assert!(parse_snap_disabled("").is_empty());
+    }
+
+    #[test]
+    fn mise_self_update_only_where_it_can() {
+        assert!(mise_can_self_update(
+            r#"{"version":"2026.12.22","self_update_available":true}"#
+        ));
+        for no in [
+            r#"{"version":"2026.12.22","self_update_available":false}"#,
+            r#"{"version":"2024.1.0"}"#,
+            "mise ERROR",
+            "",
+        ] {
+            assert!(!mise_can_self_update(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn mise_upgrades_tools_even_if_it_cannot_say() {
+        let ms = builtin(&Platform::test_linux("ID=ubuntu", false));
+        let mise = get(&ms, "mise");
+        assert_eq!(mise.expand(Path::new("/nonexistent/mise")), mise.steps);
     }
 
     #[test]
